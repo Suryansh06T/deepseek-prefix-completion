@@ -1,10 +1,10 @@
 {
-	"id": "deepseek-fim-manual",
-	"name": "DeepSeek FIM",
-	"version": "1.0.0",
-	"minAppVersion": "1.5.0",
-	"description": "Manual hotkey trigger for DeepSeek FIM with sentence-by-sentence ghost text.",
-	"author": "Custom Build",
-	"authorUrl": "",
-	"isDesktopOnly": false
+  "id": "deepseek-prefix-completion",
+  "name": "DeepSeek Prefix Completion",
+  "version": "1.0.0",
+  "minAppVersion": "1.4.0",
+  "description": "Ghost-text writing assistant powered by DeepSeek's prefix-completion API, with context from your linked notes.",
+  "author": "Your Name",
+  "authorUrl": "",
+  "isDesktopOnly": false
 }
