@@ -12,7 +12,6 @@ import {
   Editor,
   MarkdownView,
   Modal,
-  Notice,
   Plugin,
   PluginSettingTab,
   Setting,
@@ -56,8 +55,20 @@ interface DeepSeekSettings {
    * This is everything before the prefix tail.
    */
   maxBodyChars: number;
-  /** Max characters taken from each linked note */
-  maxCharsPerLinkedNote: number;
+  /**
+   * Max characters taken from each depth-1 linked note.
+   * 0 = include the full file.
+   */
+  maxCharsDepth1: number;
+  /**
+   * Max characters taken from each depth-2+ linked note.
+   * These notes are less directly relevant so a tighter budget is sensible.
+   */
+  maxCharsDepth2Plus: number;
+  /** Max number of files to include at depth 1 (outgoing + incoming combined). */
+  maxFilesDepth1: number;
+  /** Max number of files to include at depth 2+ (outgoing + incoming combined). */
+  maxFilesDepth2Plus: number;
   /** Temperature (0 = deterministic, 1 = creative) */
   temperature: number;
 }
@@ -68,7 +79,10 @@ const DEFAULT_SETTINGS: DeepSeekSettings = {
   maxTokens: 300,
   prefixTailChars: 400,
   maxBodyChars: 3000,
-  maxCharsPerLinkedNote: 600,
+  maxCharsDepth1: 0,
+  maxCharsDepth2Plus: 1000,
+  maxFilesDepth1: 10,
+  maxFilesDepth2Plus: 6,
   temperature: 0.7,
 };
 
@@ -108,6 +122,161 @@ class DiagnosticModal extends Modal {
     new Setting(contentEl)
       .addButton((b) => b.setButtonText("Close").onClick(() => this.close()));
   }
+  onClose() { this.contentEl.empty(); }
+}
+
+// ─────────────────────────────────────────────
+// Context Debug Info
+// ─────────────────────────────────────────────
+
+interface LinkedNoteInfo {
+  path: string;
+  basename: string;
+  depth: number;
+  /** "outgoing" = the parent note links TO this one; "incoming" = this note links TO the parent */
+  direction: "outgoing" | "incoming";
+  /**
+   * Basename of the note through which this one was reached.
+   * null = directly connected to the current (root) file.
+   */
+  via: string | null;
+  charsTaken: number;
+  totalChars: number;
+  /** The actual content slice sent to the model */
+  snippet: string;
+  /** True when the snippet was cut short due to the per-degree char budget */
+  truncated: boolean;
+  /** True when this file was excluded because the per-degree file cap was reached */
+  excluded: boolean;
+}
+
+interface ContextDebugInfo {
+  timestamp: string;
+  currentFile: string;
+  docTotal: number;
+  bodyChars: number;
+  tailChars: number;
+  tailPreview: string;        // last 120 chars of the tail (what the model continues from)
+  trailingSpace: string;      // e.g. "\n\n"
+  linkedNotes: LinkedNoteInfo[];
+  linkedContextChars: number;
+  excludedCount: number;
+}
+
+class ContextDebugModal extends Modal {
+  private info: ContextDebugInfo;
+  constructor(app: App, info: ContextDebugInfo) {
+    super(app);
+    this.info = info;
+  }
+
+  onOpen() {
+    const { contentEl, info } = this;
+    contentEl.empty();
+    contentEl.createEl("h3", { text: "DeepSeek — Context Debug" });
+    contentEl.createEl("p", {
+      text: `Last triggered: ${info.timestamp}  ·  File: ${info.currentFile}`,
+      cls: "setting-item-description",
+    });
+
+    // ── Document split ──────────────────────────────────────────────────
+    contentEl.createEl("h4", { text: "Document split" });
+    const splitTable = contentEl.createEl("table");
+    splitTable.style.cssText = "width:100%;border-collapse:collapse;margin-bottom:12px;";
+    for (const [label, value] of [
+      ["Total chars at cursor", String(info.docTotal)],
+      ["Body chars (context)", String(info.bodyChars)],
+      ["Tail chars (prefix)", String(info.tailChars)],
+      ["Trailing whitespace", JSON.stringify(info.trailingSpace)],
+    ]) {
+      const row = splitTable.createEl("tr");
+      const td1 = row.createEl("td", { text: label });
+      td1.style.cssText = "padding:3px 10px 3px 0;color:var(--text-muted);white-space:nowrap;";
+      const td2 = row.createEl("td", { text: value });
+      td2.style.cssText = "padding:3px 0;font-family:var(--font-monospace);";
+    }
+
+    contentEl.createEl("p", {
+      text: "Tail preview (what the model continues from):",
+      cls: "setting-item-description",
+    });
+    const tailPre = contentEl.createEl("pre");
+    tailPre.style.cssText =
+      "background:var(--background-secondary);padding:8px 10px;border-radius:5px;" +
+      "font-size:11px;white-space:pre-wrap;word-break:break-all;margin-bottom:14px;max-height:120px;overflow:auto;";
+    tailPre.textContent = info.tailPreview || "(empty — cursor may be at a blank line)";
+
+    // ── Linked notes ────────────────────────────────────────────────────
+    contentEl.createEl("h4", { text: "Linked notes" });
+
+    if (info.linkedNotes.length === 0) {
+      contentEl.createEl("p", {
+        text: "None found. The current note has no outgoing or incoming wiki-links, or link degree is 0.",
+        cls: "setting-item-description",
+      });
+    } else {
+      const included = info.linkedNotes.filter(n => !n.excluded);
+      const excluded = info.linkedNotes.filter(n => n.excluded);
+      contentEl.createEl("p", {
+        text: `${included.length} note(s) included · ${info.linkedContextChars} total chars sent` +
+              (excluded.length ? ` · ${excluded.length} excluded (file cap)` : ""),
+        cls: "setting-item-description",
+      });
+
+      // ── Legend ────────────────────────────────────────────────────────────
+      const legend = contentEl.createEl("p");
+      legend.style.cssText = "font-size:11px;color:var(--text-muted);margin-bottom:8px;";
+      legend.innerHTML =
+        "<b>→ outgoing</b>: this note links to the neighbour &nbsp;|&nbsp; " +
+        "<b>← incoming</b>: the neighbour links to this note";
+
+      const noteTable = contentEl.createEl("table");
+      noteTable.style.cssText = "width:100%;border-collapse:collapse;";
+
+      // Header
+      const hrow = noteTable.createEl("tr");
+      for (const h of ["Dir", "Note", "Depth", "Via", "Sent", "Total", "Flags"]) {
+        const th = hrow.createEl("th", { text: h });
+        th.style.cssText =
+          "text-align:left;padding:3px 8px 3px 0;border-bottom:1px solid var(--background-modifier-border);" +
+          "color:var(--text-muted);font-weight:600;font-size:11px;";
+      }
+
+      for (const n of info.linkedNotes) {
+        const row = noteTable.createEl("tr");
+        const arrow = n.direction === "outgoing" ? "→" : "←";
+        const arrowColor = n.direction === "outgoing"
+          ? "color:var(--color-green,#4caf50);"
+          : "color:var(--color-blue,#2196f3);";
+        const flags = [
+          n.excluded  ? "excluded" : null,
+          n.truncated ? "truncated" : null,
+        ].filter(Boolean).join(", ") || "—";
+        const flagColor = n.excluded
+          ? "color:var(--color-red,#f44336);"
+          : n.truncated ? "color:var(--color-yellow,#ff9800);" : "color:var(--text-muted);";
+        const cells: [string, string][] = [
+          [arrow,            `font-weight:700;font-size:13px;${arrowColor}`],
+          [n.basename,       n.excluded ? "color:var(--text-muted);text-decoration:line-through;" : "font-weight:500;"],
+          [String(n.depth),  "color:var(--text-muted);text-align:center;"],
+          [n.via ?? "—",     "color:var(--text-muted);font-style:italic;"],
+          [n.excluded ? "—" : String(n.charsTaken), "font-family:var(--font-monospace);"],
+          [String(n.totalChars), "font-family:var(--font-monospace);color:var(--text-muted);"],
+          [flags,            `font-size:11px;${flagColor}`],
+        ];
+        for (const [text, extra] of cells) {
+          const td = row.createEl("td", { text });
+          td.style.cssText = `padding:3px 8px 3px 0;font-size:12px;${extra}`;
+        }
+      }
+      contentEl.appendChild(noteTable);
+    }
+
+    contentEl.createEl("br");
+    new Setting(contentEl)
+      .addButton((b) => b.setButtonText("Close").setCta().onClick(() => this.close()));
+  }
+
   onClose() { this.contentEl.empty(); }
 }
 
@@ -310,10 +479,23 @@ export default class DeepSeekCompletionPlugin extends Plugin {
   private sentenceIdx           = 0;
   private busy                  = false;
 
+  /** Most recent context snapshot — shown by the "Show context debug" command */
+  private lastContextDebug: ContextDebugInfo | null = null;
+
+  /** Persistent status bar element — set once in onload, updated throughout */
+  private statusBarEl!: HTMLElement;
+  /** Timer handle for auto-clearing transient status messages */
+  private statusClearTimer: ReturnType<typeof setTimeout> | null = null;
+
   // ── Lifecycle ──────────────────────────────
 
   async onload() {
     await this.loadSettings();
+
+    // Create a single status bar item that lives for the plugin's lifetime.
+    this.statusBarEl = this.addStatusBarItem();
+    this.statusBarEl.addClass("dsc-status");
+
     this.registerEditorExtension(this.buildEditorExtension());
     this.addCommand({
       id: "deepseek-trigger-completion",
@@ -323,12 +505,49 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         this.triggerCompletion(editor, view);
       },
     });
+    this.addCommand({
+      id: "deepseek-show-context-debug",
+      name: "Show last context debug info",
+      callback: () => {
+        if (!this.lastContextDebug) {
+          this.setStatus("no completion run yet — trigger one first", 4000);
+          return;
+        }
+        new ContextDebugModal(this.app, this.lastContextDebug).open();
+      },
+    });
     this.addSettingTab(new DeepSeekSettingTab(this.app, this));
     this.injectStyles();
   }
 
   onunload() {
     document.getElementById("dsc-styles")?.remove();
+    if (this.statusClearTimer !== null) clearTimeout(this.statusClearTimer);
+  }
+
+  // ── Status bar helpers ─────────────────────
+
+  /**
+   * Set the status bar text.
+   * @param text  Message to display (empty string clears it).
+   * @param autoClearMs  If > 0, automatically clear after this many ms.
+   */
+  private setStatus(text: string, autoClearMs = 0): void {
+    if (this.statusClearTimer !== null) {
+      clearTimeout(this.statusClearTimer);
+      this.statusClearTimer = null;
+    }
+    this.statusBarEl.setText(text ? `DeepSeek: ${text}` : "");
+    if (text && autoClearMs > 0) {
+      this.statusClearTimer = setTimeout(() => {
+        this.statusBarEl.setText("");
+        this.statusClearTimer = null;
+      }, autoClearMs);
+    }
+  }
+
+  private clearStatus(): void {
+    this.setStatus("");
   }
 
   // ── CM6 extension bundle ───────────────────
@@ -349,10 +568,6 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     const remaining = this.sentences.slice(this.sentenceIdx + 1).join("");
     this.sentenceIdx++;
 
-    // Insert the sentence then derive the new cursor position from the
-    // transaction mapping — do NOT use pos + sentence.length directly
-    // because CM6 positions are byte offsets and multi-byte chars would
-    // mis-align the cursor and the ghost anchor.
     view.dispatch(
       view.state.update({
         changes:   { from: pos, insert: sentence },
@@ -360,17 +575,23 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         effects: remaining
           ? effectSetGhost.of({ text: remaining, anchorPos: pos + sentence.length })
           : effectClearGhost.of(),
-        // scrollIntoView keeps the cursor visible as sentences are accepted
         scrollIntoView: true,
       })
     );
 
-    if (!remaining) this.resetGhostState();
+    if (remaining) {
+      const left = this.sentences.length - this.sentenceIdx;
+      this.setStatus(`${left} sentence${left === 1 ? "" : "s"} remaining — Tab / Esc`);
+    } else {
+      this.resetGhostState();
+      this.setStatus("Done", 3000);
+    }
   }
 
   clearGhost(view: EditorView): void {
     view.dispatch({ effects: effectClearGhost.of() });
     this.resetGhostState();
+    this.clearStatus();
   }
 
   private resetGhostState() {
@@ -383,7 +604,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
   async triggerCompletion(editor: Editor, view: MarkdownView): Promise<void> {
     if (this.busy) return;
     if (!this.settings.apiKey) {
-      new Notice("DeepSeek Completion: add your API key in Settings.", 4000);
+      this.setStatus("add your API key in Settings", 5000);
       return;
     }
 
@@ -392,49 +613,25 @@ export default class DeepSeekCompletionPlugin extends Plugin {
 
     this.clearGhost(cmView);
     this.busy = true;
-    const notice = new Notice("DeepSeek: fetching completion…", 0);
+    this.setStatus("fetching…");
 
     try {
       const currentFile = view.file;
       if (!currentFile) throw new Error("No active file.");
 
       // ── 1. Linked-note context ──────────────────────────────────────────
-      const linkedContext = await this.buildLinkedContext(currentFile);
+      const { context: linkedContext, notes: linkedNotes } = await this.buildLinkedContext(currentFile);
 
       // ── 2. Split document into BODY + PREFIX TAIL ───────────────────────
-      //
-      // KEY INSIGHT: if we send the entire document as the assistant prefix,
-      // the model sees a "complete" text and generates nothing.
-      //
-      // Solution:
-      //   • BODY  → sent in the user message as "document so far" context
-      //   • TAIL  → last N chars, sent as the assistant prefix (what the
-      //             model must continue FROM)
-      //
-      // The model is only asked to continue from the tail, so it always has
-      // clear reason to generate new text.
-
       const cursor      = editor.getCursor();
       const fullDoc     = editor.getRange({ line: 0, ch: 0 }, cursor);
 
-      // ── Strip trailing whitespace from the prefix tail ──────────────────
-      //
-      // ROOT CAUSE of "empty completion / finish_reason:stop / 0 tokens":
-      //   A tail ending with \n, \n\n, or sentence-final punctuation looks
-      //   like a completed document — the model emits EOS immediately.
-      //
-      // Fix: rstrip the full doc, take the tail from THAT, then also strip
-      //   any trailing punctuation so the prefix is always "open / unfinished".
-      //   The stripped whitespace is preserved in body context.
       const strippedDoc   = fullDoc.trimEnd();
-      const trailingSpace = fullDoc.slice(strippedDoc.length); // e.g. "\n\n"
+      const trailingSpace = fullDoc.slice(strippedDoc.length);
 
       const rawTail = strippedDoc.slice(-this.settings.prefixTailChars);
-      // Strip trailing sentence-final punctuation so the prefix is open-ended.
       const tail    = rawTail.replace(/[.!?\u2026\s]+$/, "");
 
-      // Body = everything before rawTail, plus the original trailing whitespace
-      // appended as context so the model understands paragraph position.
       const body = (
         strippedDoc
           .slice(0, strippedDoc.length - rawTail.length)
@@ -442,25 +639,40 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         + trailingSpace
       );
 
+      // ── Capture debug snapshot ──────────────────────────────────────────
+      this.lastContextDebug = {
+        timestamp:          new Date().toLocaleTimeString(),
+        currentFile:        currentFile.path,
+        docTotal:           fullDoc.length,
+        bodyChars:          body.length,
+        tailChars:          tail.length,
+        tailPreview:        tail.slice(-120),
+        trailingSpace,
+        linkedNotes,
+        linkedContextChars: linkedContext.length,
+        excludedCount:      linkedNotes.filter(n => n.excluded).length,
+      };
+
       console.debug(
         "[DeepSeek] doc total:", fullDoc.length,
         "| trailingSpace:", JSON.stringify(trailingSpace),
         "| body:", body.length,
         "| tail (last 80):", JSON.stringify(tail.slice(-80)),
-        "| linked:", linkedContext.length
+        "| linked notes:", linkedNotes.length,
+        "| linked chars:", linkedContext.length
       );
 
       // ── 3. Build messages ───────────────────────────────────────────────
-      //
-      // Structure:
-      //   system  : role description
-      //   user    : linked-note context + document body + explicit instruction
-      //   assistant (prefix=true) : document tail  ← model continues from here
-
       let userContent = "";
 
       if (linkedContext.trim()) {
-        userContent += `<linked_notes>\n${linkedContext}\n</linked_notes>\n\n`;
+        userContent +=
+          `The following notes are from the same Obsidian vault and are linked to the current note.\n` +
+          `Each section header tells you the DIRECTION and DEPTH of the relationship:\n` +
+          `  • "outgoing (depth N)" means the current note explicitly links TO that note — treat it as a reference the author has chosen.\n` +
+          `  • "incoming (depth N)" means that note links TO the current note — treat it as context that references this note.\n` +
+          `  • "via X" means the connection is indirect, reached through note X.\n\n` +
+          `<linked_notes>\n${linkedContext}\n</linked_notes>\n\n`;
       }
 
       if (body.trim()) {
@@ -471,6 +683,8 @@ export default class DeepSeekCompletionPlugin extends Plugin {
 
       userContent +=
         `Continue the document naturally from where it ends. ` +
+        `Use the linked notes above to inform the writing — prefer outgoing (depth 1) links as primary references ` +
+        `and incoming links as thematic context. ` +
         `Output ONLY the continuation text. Do NOT repeat any text already written.`;
 
       const messages: DeepSeekMessage[] = [
@@ -487,8 +701,6 @@ export default class DeepSeekCompletionPlugin extends Plugin {
           content: userContent,
         },
         {
-          // The actual prefix — the model CONTINUES FROM the end of this string.
-          // Sending only the tail (not the full doc) gives the model room to generate.
           role: "assistant",
           content: tail || "Here is my continuation:\n\n",
           prefix: true,
@@ -503,10 +715,9 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         this.settings.temperature
       );
 
-      notice.hide();
-
       // ── 5. Handle empty response ────────────────────────────────────────
       if (!result.content.trim()) {
+        this.setStatus("empty response — see diagnostic", 6000);
         const diagInfo = [
           `finish_reason : ${result.finishReason}`,
           `prompt tokens : ${result.promptTokens}`,
@@ -520,17 +731,13 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         return;
       }
 
-      // ── 6. Strip echoed prefix if model repeated part of the tail ────────
+      // ── 6. Strip echoed prefix ──────────────────────────────────────────
       let completion = result.content;
 
-      // The model received `tail` as prefix. It should NOT repeat it, but
-      // some models do. Strip it if found at the start of the response.
       if (tail && completion.startsWith(tail)) {
         completion = completion.slice(tail.length);
         console.debug("[DeepSeek] Stripped full tail echo.");
       } else {
-        // Partial echo: model may have repeated the last sentence of the tail.
-        // Try progressively shorter suffixes of the tail (down to 20 chars).
         const words = tail.split(/\s+/);
         for (let i = words.length - 1; i >= 0 && words.slice(i).join(" ").length >= 20; i--) {
           const suffix = words.slice(i).join(" ");
@@ -543,11 +750,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       }
 
       if (!completion.trim()) {
-        new Notice(
-          "DeepSeek: model only echoed the prefix. " +
-          "Try placing cursor inside a sentence (not at end of paragraph).",
-          6000
-        );
+        this.setStatus("only echoed prefix — place cursor inside a sentence", 6000);
         return;
       }
 
@@ -560,14 +763,12 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         effects: effectSetGhost.of({ text: completion, anchorPos }),
       });
 
-      new Notice(
-        `DeepSeek: ${this.sentences.length} sentence(s) ready — Tab to accept, Esc to dismiss.`,
-        4000
-      );
+      const count = this.sentences.length;
+      this.setStatus(`${count} sentence${count === 1 ? "" : "s"} ready — Tab / Esc`);
+
     } catch (err: unknown) {
-      notice.hide();
       const msg = err instanceof Error ? err.message : String(err);
-      new Notice(`DeepSeek error: ${msg}`, 8000);
+      this.setStatus(`error: ${msg}`, 8000);
       console.error("[DeepSeek Completion]", err);
     } finally {
       this.busy = false;
@@ -576,41 +777,22 @@ export default class DeepSeekCompletionPlugin extends Plugin {
 
   // ── Linked-note context builder ────────────
 
-  private async buildLinkedContext(startFile: TFile): Promise<string> {
-    const { linkDegree, maxCharsPerLinkedNote } = this.settings;
-    const visited  = new Set<string>([startFile.path]);
-    const queue: Array<{ file: TFile; depth: number }> = [{ file: startFile, depth: 0 }];
-    const snippets: string[] = [];
+  // ── Link graph helpers ────────────────────
 
-    while (queue.length > 0) {
-      const { file, depth } = queue.shift()!;
-      if (depth >= linkDegree) continue;
-
-      for (const neighbour of this.getLinkedFiles(file)) {
-        if (visited.has(neighbour.path)) continue;
-        visited.add(neighbour.path);
-
-        const content = await this.app.vault.cachedRead(neighbour);
-        snippets.push(`## ${neighbour.basename}\n${content.slice(0, maxCharsPerLinkedNote)}`);
-        queue.push({ file: neighbour, depth: depth + 1 });
-      }
+  /** Files that `file` explicitly links to (outgoing). Only .md files. */
+  private getOutgoingFiles(file: TFile): TFile[] {
+    const linked = new Set<TFile>();
+    const cache  = this.app.metadataCache.getFileCache(file);
+    for (const link of [...(cache?.links ?? []), ...(cache?.embeds ?? [])]) {
+      const dest = this.app.metadataCache.getFirstLinkpathDest(link.link, file.path);
+      if (dest && dest.extension === "md") linked.add(dest);
     }
-    return snippets.join("\n\n");
+    return Array.from(linked);
   }
 
-  private getLinkedFiles(file: TFile): TFile[] {
+  /** Files that link TO `file` (incoming / backlinks). Only .md files. */
+  private getIncomingFiles(file: TFile): TFile[] {
     const linked = new Set<TFile>();
-    const cache = this.app.metadataCache.getFileCache(file);
-
-    for (const link of cache?.links ?? []) {
-      const dest = this.app.metadataCache.getFirstLinkpathDest(link.link, file.path);
-      if (dest) linked.add(dest);
-    }
-    for (const embed of cache?.embeds ?? []) {
-      const dest = this.app.metadataCache.getFirstLinkpathDest(embed.link, file.path);
-      if (dest) linked.add(dest);
-    }
-
     for (const other of this.app.vault.getMarkdownFiles()) {
       if (other.path === file.path) continue;
       const otherCache = this.app.metadataCache.getFileCache(other);
@@ -623,12 +805,209 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     return Array.from(linked);
   }
 
+  // ── Linked-note context builder ────────────
+
+  private async buildLinkedContext(
+    startFile: TFile
+  ): Promise<{ context: string; notes: LinkedNoteInfo[] }> {
+    const {
+      linkDegree,
+      maxCharsDepth1,
+      maxCharsDepth2Plus,
+      maxFilesDepth1,
+      maxFilesDepth2Plus,
+    } = this.settings;
+
+    interface QueueItem {
+      file:      TFile;
+      depth:     number;
+      direction: "outgoing" | "incoming";
+      via:       string | null;
+    }
+
+    const visited  = new Set<string>([startFile.path]);
+    const queue:   QueueItem[] = [];
+    const notes:   LinkedNoteInfo[] = [];
+
+    // Per-depth file counters (keyed by depth, capped per setting).
+    const fileCountByDepth = new Map<number, number>();
+    const fileCapForDepth  = (d: number) => d === 1 ? maxFilesDepth1 : maxFilesDepth2Plus;
+    const charCapForDepth  = (d: number) =>
+      d === 1
+        ? (maxCharsDepth1 > 0 ? maxCharsDepth1 : Infinity)
+        : maxCharsDepth2Plus;
+
+    // Seed depth-1 neighbours directly from the root file.
+    for (const f of this.getOutgoingFiles(startFile)) {
+      if (!visited.has(f.path))
+        queue.push({ file: f, depth: 1, direction: "outgoing", via: null });
+    }
+    for (const f of this.getIncomingFiles(startFile)) {
+      if (!visited.has(f.path))
+        queue.push({ file: f, depth: 1, direction: "incoming", via: null });
+    }
+
+    while (queue.length > 0) {
+      const item = queue.shift()!;
+      if (item.depth > linkDegree) continue;
+      if (visited.has(item.file.path)) continue;
+      visited.add(item.file.path);
+
+      // ── Only .md files ──────────────────────────────────────────────────
+      if (item.file.extension !== "md") continue;
+
+      // ── Per-depth file cap ──────────────────────────────────────────────
+      const depthCount = fileCountByDepth.get(item.depth) ?? 0;
+      const cap        = fileCapForDepth(item.depth);
+
+      if (depthCount >= cap) {
+        // Record as excluded so the debug modal shows it
+        notes.push({
+          path:       item.file.path,
+          basename:   item.file.basename,
+          depth:      item.depth,
+          direction:  item.direction,
+          via:        item.via,
+          charsTaken: 0,
+          totalChars: 0,
+          snippet:    "",
+          truncated:  false,
+          excluded:   true,
+        });
+        continue;
+      }
+      fileCountByDepth.set(item.depth, depthCount + 1);
+
+      // ── Per-depth char cap ──────────────────────────────────────────────
+      const content    = await this.app.vault.cachedRead(item.file);
+      const limit      = charCapForDepth(item.depth);
+      const charsTaken = Math.min(content.length, limit);
+      const snippet    = content.slice(0, charsTaken);
+      const truncated  = charsTaken < content.length;
+
+      notes.push({
+        path:       item.file.path,
+        basename:   item.file.basename,
+        depth:      item.depth,
+        direction:  item.direction,
+        via:        item.via,
+        charsTaken,
+        totalChars: content.length,
+        snippet,
+        truncated,
+        excluded:   false,
+      });
+
+      // Expand further only if we haven't hit the degree limit.
+      if (item.depth < linkDegree) {
+        for (const f of this.getOutgoingFiles(item.file)) {
+          if (!visited.has(f.path))
+            queue.push({ file: f, depth: item.depth + 1, direction: "outgoing", via: item.file.basename });
+        }
+        for (const f of this.getIncomingFiles(item.file)) {
+          if (!visited.has(f.path))
+            queue.push({ file: f, depth: item.depth + 1, direction: "incoming", via: item.file.basename });
+        }
+      }
+    }
+
+    const context = this.formatLinkedContext(startFile.basename, notes);
+    return { context, notes };
+  }
+
+  /**
+   * Formats collected linked notes into a structured context string that
+   * makes the relationship graph legible to the model.
+   *
+   * Layout:
+   *   Depth-1 outgoing → notes this file deliberately references
+   *   Depth-1 incoming → notes that cite this file (backlinks)
+   *   Depth-2+ grouped by the intermediate "via" note, direction labelled
+   */
+  private formatLinkedContext(currentBasename: string, notes: LinkedNoteInfo[]): string {
+    if (notes.length === 0) return "";
+
+    const sections: string[] = [];
+
+    // ── Group by depth — only included notes go to the model ─────────────
+    const active    = notes.filter(n => !n.excluded);
+    const depth1Out = active.filter(n => n.depth === 1 && n.direction === "outgoing");
+    const depth1In  = active.filter(n => n.depth === 1 && n.direction === "incoming");
+    const deeper    = active.filter(n => n.depth >= 2);
+
+    const excluded  = notes.filter(n => n.excluded);
+    const excNames  = excluded.map(n => n.basename).join(", ");
+
+    const noteBlock = (n: LinkedNoteInfo) => {
+      const truncNote = n.truncated
+        ? `\n[Note truncated: showing first ${n.charsTaken} of ${n.totalChars} chars]`
+        : "";
+      return `### ${n.basename}${truncNote}\n${n.snippet}`;
+    };
+
+    if (depth1Out.length > 0) {
+      sections.push(
+        `## Notes referenced BY "${currentBasename}" — outgoing, depth 1\n` +
+        `(The author of the current note has explicitly linked to these)\n\n` +
+        depth1Out.map(noteBlock).join("\n\n")
+      );
+    }
+
+    if (depth1In.length > 0) {
+      sections.push(
+        `## Notes that reference "${currentBasename}" — incoming, depth 1\n` +
+        `(These notes link to the current note; they provide thematic context)\n\n` +
+        depth1In.map(noteBlock).join("\n\n")
+      );
+    }
+
+    if (deeper.length > 0) {
+      // Group deeper notes by their "via" intermediary
+      const byVia = new Map<string, LinkedNoteInfo[]>();
+      for (const n of deeper) {
+        const key = n.via ?? "unknown";
+        if (!byVia.has(key)) byVia.set(key, []);
+        byVia.get(key)!.push(n);
+      }
+
+      for (const [via, group] of byVia) {
+        const out = group.filter(n => n.direction === "outgoing");
+        const inc = group.filter(n => n.direction === "incoming");
+        const depth = group[0].depth;
+
+        if (out.length > 0) {
+          sections.push(
+            `## Notes referenced by "${via}" — outgoing, depth ${depth} (via "${via}")\n` +
+            out.map(noteBlock).join("\n\n")
+          );
+        }
+        if (inc.length > 0) {
+          sections.push(
+            `## Notes that reference "${via}" — incoming, depth ${depth} (via "${via}")\n` +
+            inc.map(noteBlock).join("\n\n")
+          );
+        }
+      }
+    }
+
+    if (excluded.length > 0) {
+      sections.push(
+        `## Excluded notes (file cap reached — not included in context)\n` +
+        `The following ${excluded.length} note(s) were found in the link graph but omitted ` +
+        `because the per-degree file limit was reached: ${excNames}.\n` +
+        `Adjust "Max files depth 1 / depth 2+" in plugin settings to include more.`
+      );
+    }
+
+    return sections.join("\n\n");
+  }
+
   // ── Utilities ──────────────────────────────
 
   private getCmView(editor: Editor): EditorView | null {
     const cm = (editor as unknown as { cm?: EditorView }).cm;
     if (cm instanceof EditorView) return cm;
-    new Notice("DeepSeek: cannot access editor internals.", 4000);
+    this.setStatus("cannot access editor internals", 4000);
     return null;
   }
 
@@ -648,6 +1027,10 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       @keyframes dsc-fade-in {
         from { opacity: 0; }
         to   { opacity: 0.55; }
+      }
+      .dsc-status {
+        font-size: var(--font-ui-smaller);
+        color: var(--text-muted);
       }
     `;
     document.head.appendChild(style);
@@ -752,15 +1135,53 @@ class DeepSeekSettingTab extends PluginSettingTab {
           })
       );
 
+    containerEl.createEl("h3", { text: "Linked-note context" });
+
     new Setting(containerEl)
-      .setName("Max chars per linked note")
-      .setDesc("Snippet size taken from each neighbouring note.")
+      .setName("Max chars — depth 1 notes")
+      .setDesc("Characters included from each directly-linked note. Set to 0 for the full file.")
       .addText((t) =>
-        t.setPlaceholder("600")
-          .setValue(String(this.plugin.settings.maxCharsPerLinkedNote))
+        t.setPlaceholder("0 (full file)")
+          .setValue(String(this.plugin.settings.maxCharsDepth1))
           .onChange(async (v) => {
             const n = parseInt(v, 10);
-            if (!isNaN(n) && n > 0) { this.plugin.settings.maxCharsPerLinkedNote = n; await this.plugin.saveSettings(); }
+            if (!isNaN(n) && n >= 0) { this.plugin.settings.maxCharsDepth1 = n; await this.plugin.saveSettings(); }
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Max chars — depth 2+ notes")
+      .setDesc("Characters included from each note reached via an intermediate hop. Recommended: 500–2000.")
+      .addText((t) =>
+        t.setPlaceholder("1000")
+          .setValue(String(this.plugin.settings.maxCharsDepth2Plus))
+          .onChange(async (v) => {
+            const n = parseInt(v, 10);
+            if (!isNaN(n) && n > 0) { this.plugin.settings.maxCharsDepth2Plus = n; await this.plugin.saveSettings(); }
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Max files — depth 1")
+      .setDesc("Maximum number of directly-linked notes to include in context.")
+      .addText((t) =>
+        t.setPlaceholder("10")
+          .setValue(String(this.plugin.settings.maxFilesDepth1))
+          .onChange(async (v) => {
+            const n = parseInt(v, 10);
+            if (!isNaN(n) && n > 0) { this.plugin.settings.maxFilesDepth1 = n; await this.plugin.saveSettings(); }
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Max files — depth 2+")
+      .setDesc("Maximum number of indirect (depth 2+) notes to include in context.")
+      .addText((t) =>
+        t.setPlaceholder("6")
+          .setValue(String(this.plugin.settings.maxFilesDepth2Plus))
+          .onChange(async (v) => {
+            const n = parseInt(v, 10);
+            if (!isNaN(n) && n > 0) { this.plugin.settings.maxFilesDepth2Plus = n; await this.plugin.saveSettings(); }
           })
       );
 
