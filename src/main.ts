@@ -1,14 +1,18 @@
-import { App, Plugin, PluginSettingTab, Setting, requestUrl, MarkdownView } from 'obsidian';
+import { App, Plugin, PluginSettingTab, Setting, requestUrl, MarkdownView, TFile } from 'obsidian';
 import { StateField, StateEffect, Transaction, Prec } from "@codemirror/state";
 import { EditorView, keymap, Decoration, WidgetType, ViewPlugin, ViewUpdate } from "@codemirror/view";
 
 // --- SETTINGS INTERFACE ---
 interface DeepSeekSettings {
     apiKey: string;
+    maxContextFiles: number;
+    linkDegree: number;
 }
 
 const DEFAULT_SETTINGS: DeepSeekSettings = {
-    apiKey: ''
+    apiKey: '',
+    maxContextFiles: 30,
+    linkDegree: 1
 }
 
 // --- CODEMIRROR 6 STATE & EFFECTS ---
@@ -131,6 +135,63 @@ export default class DeepSeekFIMPlugin extends Plugin {
     statusBarText: HTMLElement;
     private requestVersion = 0; // Tracks API requests to prevent stale overwrites
 
+    // --- CONTEXT EXTRACTION (BFS Traversal) ---
+    async getLinkedNotesContext(activeFile: TFile, degree: number, maxFiles: number): Promise<string> {
+        const contextFiles = new Set<TFile>();
+        const visitedPaths = new Set<string>();
+        // Queue stores the file and its current depth/degree from the active file
+        const queue: {file: TFile, currentDepth: number}[] = [{file: activeFile, currentDepth: 0}];
+        
+        visitedPaths.add(activeFile.path);
+
+        while (queue.length > 0 && contextFiles.size < maxFiles) {
+            const { file, currentDepth } = queue.shift()!;
+
+            // Add to context if it's not the active file itself
+            if (currentDepth > 0) {
+                contextFiles.add(file);
+            }
+
+            // If we haven't reached the max degree, find neighbors
+            if (currentDepth < degree) {
+                const cache = this.app.metadataCache.getFileCache(file);
+
+                // 1. Outgoing Links
+                if (cache?.links) {
+                    for (const link of cache.links) {
+                        const destFile = this.app.metadataCache.getFirstLinkpathDest(link.link, file.path);
+                        if (destFile && destFile instanceof TFile && !visitedPaths.has(destFile.path)) {
+                            visitedPaths.add(destFile.path);
+                            queue.push({ file: destFile, currentDepth: currentDepth + 1 });
+                        }
+                    }
+                }
+
+                // 2. Incoming Links (Backlinks)
+                const resolved = this.app.metadataCache.resolvedLinks;
+                for (const [sourcePath, destinations] of Object.entries(resolved)) {
+                    if (destinations[file.path] && !visitedPaths.has(sourcePath)) {
+                        const srcFile = this.app.vault.getAbstractFileByPath(sourcePath);
+                        if (srcFile && srcFile instanceof TFile) {
+                            visitedPaths.add(sourcePath);
+                            queue.push({ file: srcFile, currentDepth: currentDepth + 1 });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Read contents
+        let contextString = "";
+        for (const file of contextFiles) {
+            if (file.extension !== 'md') continue;
+            const content = await this.app.vault.cachedRead(file);
+            contextString += `\n\n--- Note Title: ${file.basename} ---\n${content}`;
+        }
+
+        return contextString;
+    }
+
     async onload() {
         await this.loadSettings();
 
@@ -160,38 +221,37 @@ export default class DeepSeekFIMPlugin extends Plugin {
                 const cmView = view.editor.cm as EditorView;
                 const pos = cmView.state.selection.main.head;
 
-                // --- PREFIX TRUNCATION & CONTEXT PRESERVATION ---
-                // FIM has a 4K token limit (~16,000 chars). 
-                const SAFE_CHAR_LIMIT = 4000;
-                let prefix = "";
-                
-                // Safely grab view file metadata
+                // --- NEW: FETCH LINKED CONTEXT ---
                 const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
-                const fileName = mdView?.file?.basename || "Untitled";
-                const yamlMatch = doc.match(/^---\n[\s\S]*?\n---\n/);
-                const yaml = yamlMatch ? yamlMatch[0] : "";
-
-                if (pos <= SAFE_CHAR_LIMIT) {
-                    // If we are well within limits, just send the document up to the cursor.
-                    prefix = doc.slice(0, pos);
-                    // Lightly inject the file name if there's no yaml to give context
-                    if (!yaml) {
-                        prefix = `<!-- File: ${fileName} -->\n` + prefix;
-                    }
-                } else {
-                    // If the document is huge, preserve the YAML and Title at the top,
-                    // add a text break, and then attach the immediate context preceding the cursor.
-                    const topContext = yaml ? yaml : `<!-- File: ${fileName} -->\n`;
-                    const remainingLimit = Math.max(0, SAFE_CHAR_LIMIT - topContext.length - 10);
-                    const immediatePrefix = doc.slice(0, pos).slice(-remainingLimit);
-                    prefix = topContext + "\n...\n" + immediatePrefix;
+                const activeFile = mdView?.file;
+                let linkedContext = "";
+                
+                if (activeFile) {
+                    linkedContext = await this.getLinkedNotesContext(
+                        activeFile, 
+                        this.settings.linkDegree, 
+                        this.settings.maxContextFiles
+                    );
                 }
 
-                const suffix = doc.slice(pos).slice(0, SAFE_CHAR_LIMIT);
+                // --- PREFIX EXTRACTION ---
+                // Chat Prefix Completion allows much larger context (up to 64k+). 
+                const SAFE_CHAR_LIMIT = 24000;
+                let prefix = doc.slice(0, pos);
+                
+                if (prefix.length > SAFE_CHAR_LIMIT) {
+                    prefix = prefix.slice(-SAFE_CHAR_LIMIT);
+                }
+
+                // Construct system prompt with academic persona and linked notes
+                const systemPrompt = `You are a rigorous academic assistant helping the user write mathematical notes in Obsidian. 
+Continue the text naturally, matching the user's style. Use rigorous mathematical definitions, theorems, and LaTeX formatting ($...$ and $$...$$).
+Here is the background context from the user's linked atomic notes (Degree 1 links):
+${linkedContext}`;
 
                 try {
                     const response = await requestUrl({
-                        url: 'https://api.deepseek.com/beta/completions',
+                        url: 'https://api.deepseek.com/beta/chat/completions',
                         method: 'POST',
                         headers: {
                             'Content-Type': 'application/json',
@@ -199,17 +259,21 @@ export default class DeepSeekFIMPlugin extends Plugin {
                         },
                         body: JSON.stringify({
                             model: "deepseek-chat",
-                            prompt: prefix,
-                            suffix: suffix,
+                            messages: [
+                                { role: "system", content: systemPrompt },
+                                { role: "user", content: "Please continue writing my current note." },
+                                { role: "assistant", content: prefix, prefix: true }
+                            ],
                             max_tokens: 128,
-                            temperature: 0.2
+                            temperature: 0.2,
+                            stop: ["\n\n\n"] // Prevents it from hallucinating entirely new distant sections
                         })
                     });
 
                     // If a new request was triggered while this one was fetching, discard this result.
                     if (this.requestVersion !== currentRequestVersion) return;
 
-                    let completionText = response.json.choices[0].text;
+                    let completionText = response.json.choices[0].message.content;
 
                     if (completionText) {
                         // --- OVERLAP REDUCTION (Prevents repeated lines) ---
@@ -283,6 +347,30 @@ class DeepSeekSettingTab extends PluginSettingTab {
                 .setValue(this.plugin.settings.apiKey)
                 .onChange(async (value) => {
                     this.plugin.settings.apiKey = value;
+                    await this.plugin.saveSettings();
+                }));
+
+        new Setting(containerEl)
+            .setName('Max Context Files')
+            .setDesc('Maximum number of linked notes to include as context. Higher means smarter completions but consumes more tokens and takes longer.')
+            .addSlider(slider => slider
+                .setLimits(1, 100, 1)
+                .setValue(this.plugin.settings.maxContextFiles)
+                .setDynamicTooltip()
+                .onChange(async (value) => {
+                    this.plugin.settings.maxContextFiles = value;
+                    await this.plugin.saveSettings();
+                }));
+
+        new Setting(containerEl)
+            .setName('Link Degree (Depth)')
+            .setDesc('How far to traverse links. 1 = direct links only. 2 = links of links.')
+            .addSlider(slider => slider
+                .setLimits(1, 5, 1)
+                .setValue(this.plugin.settings.linkDegree)
+                .setDynamicTooltip()
+                .onChange(async (value) => {
+                    this.plugin.settings.linkDegree = value;
                     await this.plugin.saveSettings();
                 }));
     }
