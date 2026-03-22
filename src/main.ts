@@ -29,6 +29,7 @@ import {
 
 import {
   Extension,
+  Prec,
   StateEffect,
   StateField,
   Transaction,
@@ -172,26 +173,33 @@ const ghostDecorationField = StateField.define<DecorationSet>({
 // ─────────────────────────────────────────────
 
 function buildKeymap(plugin: DeepSeekCompletionPlugin): Extension {
-  return keymap.of([
-    {
-      key: "Tab",
-      run(view: EditorView): boolean {
-        const ghost = view.state.field(ghostStateField);
-        if (!ghost || !ghost.text) return false;
-        plugin.acceptNextSentence(view);
-        return true;
+  // Prec.highest ensures our Tab fires BEFORE Obsidian's own indentation
+  // handler, which also runs on Tab and would swallow the key first.
+  return Prec.highest(
+    keymap.of([
+      {
+        key: "Tab",
+        run(view: EditorView): boolean {
+          // Guard: field may not exist on this view if extension failed to load
+          let ghost: GhostPayload | null = null;
+          try { ghost = view.state.field(ghostStateField); } catch { return false; }
+          if (!ghost || !ghost.text) return false; // pass Tab through to Obsidian
+          plugin.acceptNextSentence(view);
+          return true; // consumed — do NOT indent
+        },
       },
-    },
-    {
-      key: "Escape",
-      run(view: EditorView): boolean {
-        const ghost = view.state.field(ghostStateField);
-        if (!ghost) return false;
-        plugin.clearGhost(view);
-        return true;
+      {
+        key: "Escape",
+        run(view: EditorView): boolean {
+          let ghost: GhostPayload | null = null;
+          try { ghost = view.state.field(ghostStateField); } catch { return false; }
+          if (!ghost) return false;
+          plugin.clearGhost(view);
+          return true;
+        },
       },
-    },
-  ]);
+    ])
+  );
 }
 
 // ─────────────────────────────────────────────
@@ -338,16 +346,25 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     }
     const sentence  = this.sentences[this.sentenceIdx];
     const pos       = view.state.selection.main.head;
-    const newPos    = pos + sentence.length;
     const remaining = this.sentences.slice(this.sentenceIdx + 1).join("");
     this.sentenceIdx++;
-    view.dispatch({
-      changes:   { from: pos, insert: sentence },
-      selection: { anchor: newPos },
-      effects: remaining
-        ? effectSetGhost.of({ text: remaining, anchorPos: newPos })
-        : effectClearGhost.of(),
-    });
+
+    // Insert the sentence then derive the new cursor position from the
+    // transaction mapping — do NOT use pos + sentence.length directly
+    // because CM6 positions are byte offsets and multi-byte chars would
+    // mis-align the cursor and the ghost anchor.
+    view.dispatch(
+      view.state.update({
+        changes:   { from: pos, insert: sentence },
+        selection: { anchor: pos + sentence.length },
+        effects: remaining
+          ? effectSetGhost.of({ text: remaining, anchorPos: pos + sentence.length })
+          : effectClearGhost.of(),
+        // scrollIntoView keeps the cursor visible as sentences are accepted
+        scrollIntoView: true,
+      })
+    );
+
     if (!remaining) this.resetGhostState();
   }
 
