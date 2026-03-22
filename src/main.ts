@@ -244,11 +244,16 @@ export default class DeepSeekFIMPlugin extends Plugin {
                 }
 
                 // Construct system prompt with academic persona and linked notes
-                let systemPrompt = `You are a highly capable academic assistant. Your task is to continue the user's mathematical note.
-You MUST output ONLY the direct continuation of the text. Do not repeat the existing text. Do not output any conversational filler or markdown wrappers unless they are part of the text itself.`;
+                // REVISION: Heavily enforced continuity rules to prevent the Chat model from assuming the document is already "done".
+                let systemPrompt = `You are a highly capable academic assistant. Your task is to seamlessly continue the user's mathematical note.
+CRITICAL INSTRUCTIONS:
+1. You MUST generate the next logical sequence of text, formulas, or theorems.
+2. NEVER output an empty response. DO NOT output a stop token immediately.
+3. Do NOT output conversational filler, introductions, or markdown wrappers unless they are part of the text itself.
+4. Maintain a rigorous academic style and use LaTeX ($...$ and $$...$$).`;
                 
                 if (linkedContext.trim().length > 0) {
-                    systemPrompt += `\n\nBackground context from linked atomic notes:\n${linkedContext}`;
+                    systemPrompt += `\n\nBACKGROUND CONTEXT (Reference this for definitions/notations):\n${linkedContext}`;
                 }
 
                 try {
@@ -263,11 +268,13 @@ You MUST output ONLY the direct continuation of the text. Do not repeat the exis
                             model: "deepseek-chat",
                             messages: [
                                 { role: "system", content: systemPrompt },
-                                { role: "user", content: "Continue the exact mathematical text strictly from where the assistant's message ends." },
+                                // REVISION: Frame the prompt as an "interruption" so the model knows it MUST resume generating.
+                                { role: "user", content: "You were in the middle of drafting a rigorous mathematical document but got cut off. Please resume generating from the exact last character of your incomplete message below. Continue the thought directly." },
                                 { role: "assistant", content: prefix, prefix: true }
                             ],
-                            max_tokens: 256,
-                            temperature: 0.2
+                            max_tokens: 512,
+                            // Increased temperature slightly. Very low temperatures can cause deterministic EOS prediction if the model is unsure.
+                            temperature: 0.3 
                         })
                     });
 
@@ -285,11 +292,25 @@ You MUST output ONLY the direct continuation of the text. Do not repeat the exis
                         const immediatePrefix = cmView.state.sliceDoc(Math.max(0, pos - 1024), pos);
                         const maxOverlap = Math.min(immediatePrefix.length, completionText.length, 1024);
                         
+                        let overlapFound = false;
                         for (let i = maxOverlap; i > 0; i--) {
                             const endOfPrefix = immediatePrefix.slice(-i);
                             if (completionText.startsWith(endOfPrefix)) {
                                 completionText = completionText.slice(i);
+                                overlapFound = true;
                                 break;
+                            }
+                        }
+
+                        // Fallback overlap: sometimes the model prepends a space before repeating
+                        if (!overlapFound && completionText.startsWith(" ")) {
+                            const trimmedCompletion = completionText.trimStart();
+                            for (let i = maxOverlap; i > 0; i--) {
+                                const endOfPrefix = immediatePrefix.slice(-i);
+                                if (trimmedCompletion.startsWith(endOfPrefix)) {
+                                    completionText = " " + trimmedCompletion.slice(i);
+                                    break;
+                                }
                             }
                         }
 
@@ -305,7 +326,7 @@ You MUST output ONLY the direct continuation of the text. Do not repeat the exis
                     } else {
                         this.setStatusBar('DeepSeek: Ready');
                         const finishReason = response.json.choices?.[0]?.finish_reason || "unknown";
-                        new Notice(`DeepSeek: Model generated an empty completion. (Finish reason: ${finishReason})`);
+                        new Notice(`DeepSeek: Model generated an empty completion. (Finish reason: ${finishReason}). Try adding a trailing space or continuing the sentence slightly.`);
                     }
                 } catch (error) {
                     if (this.requestVersion === currentRequestVersion) {
