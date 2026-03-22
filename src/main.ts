@@ -469,6 +469,382 @@ function splitSentences(text: string): string[] {
 }
 
 // ─────────────────────────────────────────────
+// Document structural analysis
+// ─────────────────────────────────────────────
+
+interface DocumentAnalysis {
+  /** Bare filename without extension */
+  filename: string;
+  /** Folder path within the vault, empty string if root */
+  folderPath: string;
+  /** True if a YAML frontmatter block was detected */
+  hasFrontmatter: boolean;
+  /** Values from the `tags:` frontmatter key */
+  frontmatterTags: string[];
+  /** All other YAML keys present (e.g. "aliases", "date", "type") */
+  frontmatterKeys: string[];
+  /** Every heading found above the cursor, in document order */
+  headingsAboveCursor: string[];
+  /** The nearest heading the cursor sits under (null if none) */
+  currentSectionHeading: string | null;
+  /** Markdown depth of that heading (1–6), null if none */
+  currentSectionDepth: number | null;
+  /** Dominant list style used in the document */
+  dominantListStyle: "bullets" | "numbered" | "mixed" | "none";
+  /** Whether Obsidian callout blocks (> [!...]) are used */
+  hasCallouts: boolean;
+  /** Whether fenced code blocks appear */
+  hasCodeBlocks: boolean;
+  /** Whether block-quotes (non-callout) appear */
+  hasBlockquotes: boolean;
+  /** Whether [[wikilinks]] appear at all */
+  hasWikilinks: boolean;
+  /** Rough wikilink density relative to word count */
+  wikilinkDensity: "sparse" | "moderate" | "heavy";
+  /** Average word count across paragraphs (blank-line separated) */
+  avgWordsPerParagraph: number;
+  /**
+   * Inferred writing register.
+   * Heuristic: long sentences + rare contractions → formal;
+   * short sentences + contractions + first-person → casual;
+   * code/maths + headings → technical.
+   */
+  estimatedRegister: "formal" | "casual" | "technical" | "mixed";
+  /**
+   * Loose note-type guess used to frame instructions.
+   * Derived from filename patterns and frontmatter.
+   */
+  noteTypeHint:
+    | "daily note"
+    | "meeting note"
+    | "literature note"
+    | "MOC"
+    | "permanent note"
+    | "project note"
+    | "general";
+}
+
+function analyzeDocument(
+  fullDoc: string,
+  filename: string,
+  folderPath: string
+): DocumentAnalysis {
+  const lines = fullDoc.split("\n");
+
+  // ── Frontmatter ───────────────────────────────────────────────────────────
+  let hasFrontmatter  = false;
+  let frontmatterTags: string[] = [];
+  let frontmatterKeys: string[] = [];
+  let fmEnd = 0;
+
+  if (lines[0]?.trim() === "---") {
+    const closeIdx = lines.findIndex((l, i) => i > 0 && l.trim() === "---");
+    if (closeIdx > 0) {
+      hasFrontmatter = true;
+      fmEnd          = closeIdx;
+      const fmLines  = lines.slice(1, closeIdx);
+      for (const fl of fmLines) {
+        const m = fl.match(/^(\w[\w-]*)\s*:/);
+        if (!m) continue;
+        const key = m[1].toLowerCase();
+        if (key !== "tags") frontmatterKeys.push(key);
+        // Parse tags in multiple formats: tags: [a, b] or tags:\n  - a
+        if (key === "tags") {
+          const inlineTags = fl.match(/\[([^\]]+)\]/);
+          if (inlineTags) {
+            frontmatterTags = inlineTags[1].split(",").map(t => t.trim()).filter(Boolean);
+          }
+        }
+        if (fl.trim().startsWith("- ") && fmLines.some(x => x.match(/^tags\s*:/))) {
+          frontmatterTags.push(fl.replace(/^\s*-\s*/, "").trim());
+        }
+      }
+    }
+  }
+
+  const contentLines = lines.slice(fmEnd + 1);
+
+  // ── Headings ─────────────────────────────────────────────────────────────
+  const headingsAboveCursor: string[] = [];
+  let currentSectionHeading: string | null = null;
+  let currentSectionDepth:   number | null = null;
+
+  for (const line of contentLines) {
+    const hm = line.match(/^(#{1,6})\s+(.+)/);
+    if (hm) {
+      headingsAboveCursor.push(line.trim());
+      currentSectionHeading = hm[2].trim();
+      currentSectionDepth   = hm[1].length;
+    }
+  }
+
+  // ── List style ────────────────────────────────────────────────────────────
+  let bulletCount   = 0;
+  let numberedCount = 0;
+  for (const line of contentLines) {
+    if (/^\s*[-*+]\s/.test(line)) bulletCount++;
+    if (/^\s*\d+\.\s/.test(line)) numberedCount++;
+  }
+  const dominantListStyle: DocumentAnalysis["dominantListStyle"] =
+    bulletCount === 0 && numberedCount === 0 ? "none"
+    : bulletCount > 0  && numberedCount === 0 ? "bullets"
+    : bulletCount === 0 && numberedCount > 0  ? "numbered"
+    : "mixed";
+
+  // ── Special syntax ────────────────────────────────────────────────────────
+  const fullText      = contentLines.join("\n");
+  const hasCallouts   = /^>\s*\[!/.test(fullText) || fullText.split("\n").some(l => /^>\s*\[!/.test(l));
+  const hasCodeBlocks = /```/.test(fullText);
+  const hasBlockquotes = contentLines.some(l => /^>\s+[^\[]/.test(l));
+  const wikilinkCount  = (fullText.match(/\[\[[^\]]+\]\]/g) ?? []).length;
+  const wordCount      = (fullText.match(/\b\w+\b/g) ?? []).length;
+  const hasWikilinks   = wikilinkCount > 0;
+  const wlPer1k        = wordCount > 0 ? (wikilinkCount / wordCount) * 1000 : 0;
+  const wikilinkDensity: DocumentAnalysis["wikilinkDensity"] =
+    wlPer1k < 2 ? "sparse" : wlPer1k < 8 ? "moderate" : "heavy";
+
+  // ── Paragraph length ──────────────────────────────────────────────────────
+  const paragraphs = fullText.split(/\n{2,}/).map(p => p.trim()).filter(p => p.length > 30);
+  const avgWordsPerParagraph = paragraphs.length > 0
+    ? Math.round(
+        paragraphs.reduce((s, p) => s + (p.match(/\b\w+\b/g) ?? []).length, 0) / paragraphs.length
+      )
+    : 0;
+
+  // ── Register ─────────────────────────────────────────────────────────────
+  const contractions  = (fullText.match(/\b(I'm|it's|don't|can't|won't|isn't|we're|they're|you're|I've|I'd|I'll)\b/gi) ?? []).length;
+  const firstPerson   = (fullText.match(/\bI\b/g) ?? []).length;
+  const avgSentWords  = (() => {
+    const sents = fullText.split(/[.!?]+/).filter(s => s.trim().length > 10);
+    if (!sents.length) return 15;
+    return sents.reduce((a, s) => a + (s.match(/\b\w+\b/g) ?? []).length, 0) / sents.length;
+  })();
+
+  let estimatedRegister: DocumentAnalysis["estimatedRegister"] = "mixed";
+  if (hasCodeBlocks || (headingsAboveCursor.length > 2 && avgSentWords > 16)) {
+    estimatedRegister = "technical";
+  } else if (contractions > 3 || (firstPerson > 2 && avgSentWords < 14)) {
+    estimatedRegister = "casual";
+  } else if (avgSentWords > 18 && contractions === 0) {
+    estimatedRegister = "formal";
+  }
+
+  // ── Note type hint ────────────────────────────────────────────────────────
+  const fn = filename.toLowerCase();
+  let noteTypeHint: DocumentAnalysis["noteTypeHint"] = "general";
+  if (/\d{4}-\d{2}-\d{2}/.test(fn) || /daily|journal|log/i.test(fn)) {
+    noteTypeHint = "daily note";
+  } else if (/meeting|standup|sync|1-on-1|1on1/i.test(fn)) {
+    noteTypeHint = "meeting note";
+  } else if (/^(moc|index|map of content|hub)/i.test(fn) || frontmatterKeys.includes("type") || frontmatterTags.some(t => /moc/i.test(t))) {
+    noteTypeHint = "MOC";
+  } else if (/\blit\b|literature|source|reference|book|paper|article/i.test(fn) || frontmatterTags.some(t => /lit|reference/i.test(t))) {
+    noteTypeHint = "literature note";
+  } else if (/project|sprint|milestone|roadmap/i.test(fn) || frontmatterTags.some(t => /project/i.test(t))) {
+    noteTypeHint = "project note";
+  } else if (hasFrontmatter && frontmatterKeys.length > 1) {
+    noteTypeHint = "permanent note";
+  }
+
+  return {
+    filename,
+    folderPath,
+    hasFrontmatter,
+    frontmatterTags,
+    frontmatterKeys,
+    headingsAboveCursor,
+    currentSectionHeading,
+    currentSectionDepth,
+    dominantListStyle,
+    hasCallouts,
+    hasCodeBlocks,
+    hasBlockquotes,
+    hasWikilinks,
+    wikilinkDensity,
+    avgWordsPerParagraph,
+    estimatedRegister,
+    noteTypeHint,
+  };
+}
+
+// ─────────────────────────────────────────────
+// Prompt builder
+// ─────────────────────────────────────────────
+
+interface BuildMessagesArgs {
+  docAnalysis:   DocumentAnalysis;
+  linkedContext: string;
+  linkedNotes:   LinkedNoteInfo[];
+  body:          string;
+  tail:          string;
+}
+
+function buildMessages({
+  docAnalysis,
+  linkedContext,
+  linkedNotes,
+  body,
+  tail,
+}: BuildMessagesArgs): DeepSeekMessage[] {
+  const a = docAnalysis;
+
+  // ── System prompt ─────────────────────────────────────────────────────────
+  const systemPrompt = [
+    "You are an expert writing assistant embedded inside Obsidian, a personal knowledge management app.",
+    "Your task is to continue a note exactly from the point where it ends.",
+    "",
+    "CORE RULES — follow every one of these without exception:",
+    "1. OUTPUT only the raw continuation text. No preamble, no labels, no explanations, no meta-commentary.",
+    "2. NEVER repeat text that already appears in the document.",
+    "3. MATCH the author's voice, register, rhythm, and sentence length precisely.",
+    "4. RESPECT the document's Markdown structure — do not invent new structural patterns.",
+    "5. USE the linked notes as a knowledge base — weave in their concepts, facts, or framings where they fit naturally.",
+    "6. Keep [[wikilinks]] for concepts that appear in the linked notes or are central to this vault's topic graph.",
+    "7. Do not add a heading unless the current position in the document clearly calls for one at the correct depth.",
+    "8. Do not introduce topics, references, or opinions that contradict or are alien to the existing text.",
+  ].join("\n");
+
+  // ── Document fingerprint ──────────────────────────────────────────────────
+  const structureLines: string[] = [];
+
+  structureLines.push(`Note: "${a.filename}"`);
+  if (a.folderPath) structureLines.push(`Vault folder: ${a.folderPath}`);
+  structureLines.push(`Note type (inferred): ${a.noteTypeHint}`);
+  structureLines.push(`Writing register (inferred): ${a.estimatedRegister}`);
+
+  if (a.hasFrontmatter) {
+    const fmParts: string[] = ["has YAML frontmatter"];
+    if (a.frontmatterTags.length)  fmParts.push(`tags: ${a.frontmatterTags.join(", ")}`);
+    if (a.frontmatterKeys.length)  fmParts.push(`other keys: ${a.frontmatterKeys.join(", ")}`);
+    structureLines.push(`Frontmatter: ${fmParts.join(" · ")}`);
+  }
+
+  if (a.headingsAboveCursor.length) {
+    structureLines.push(`Heading hierarchy above cursor:\n${a.headingsAboveCursor.map(h => "  " + h).join("\n")}`);
+  }
+  if (a.currentSectionHeading) {
+    structureLines.push(
+      `Cursor is inside section: "${a.currentSectionHeading}" (H${a.currentSectionDepth}) — ` +
+      `any continuation should belong to this section unless a new heading is clearly needed`
+    );
+  }
+
+  structureLines.push(`List style in use: ${a.dominantListStyle}`);
+  structureLines.push(`Average words per paragraph: ~${a.avgWordsPerParagraph}`);
+
+  const syntaxFeatures = [
+    a.hasCallouts   ? "Obsidian callouts (> [!...])" : null,
+    a.hasCodeBlocks ? "fenced code blocks" : null,
+    a.hasBlockquotes ? "block-quotes" : null,
+  ].filter(Boolean);
+  if (syntaxFeatures.length) {
+    structureLines.push(`Special syntax already used: ${syntaxFeatures.join(", ")} — match these if appropriate`);
+  }
+
+  if (a.hasWikilinks) {
+    const wlInstruction: Record<DocumentAnalysis["wikilinkDensity"], string> = {
+      sparse:   "wikilinks are used sparingly — add one only if a concept is clearly central",
+      moderate: "wikilinks appear regularly — add [[links]] for key concepts from the linked notes where natural",
+      heavy:    "this is a heavily linked note — actively use [[wikilinks]] for concepts present in the link graph",
+    };
+    structureLines.push(`Wikilink density: ${a.wikilinkDensity} — ${wlInstruction[a.wikilinkDensity]}`);
+  } else {
+    structureLines.push("No wikilinks used yet — do not introduce them unless the note type clearly calls for it");
+  }
+
+  // Note-type-specific guidance
+  const noteTypeGuidance: Record<DocumentAnalysis["noteTypeHint"], string> = {
+    "daily note":
+      "This is a daily/journal note. Write in a personal, first-person, reflective tone. " +
+      "Entries are typically short, concrete, and time-anchored.",
+    "meeting note":
+      "This is a meeting note. Use concise bullet points. " +
+      "Focus on decisions, action items, and key discussion points. " +
+      "Do not introduce opinions not supported by the document.",
+    "literature note":
+      "This is a literature/reference note. Summarise or expand on the source material. " +
+      "Attribute claims correctly. Prefer the author's framing and vocabulary.",
+    "MOC":
+      "This is a Map of Content / index note. " +
+      "Continuation should list, link, or organise related concepts. " +
+      "Heavy use of [[wikilinks]] is expected and appropriate here.",
+    "permanent note":
+      "This is a permanent/evergreen note. Write in a single, coherent, atomic idea style. " +
+      "Each paragraph should advance the central claim. Avoid tangents.",
+    "project note":
+      "This is a project note. Be concrete, action-oriented, and structured. " +
+      "Use task lists (- [ ]) if the existing text does so.",
+    "general":
+      "Write in the same style and register the author has established.",
+  };
+  structureLines.push(`\nNote-type guidance: ${noteTypeGuidance[a.noteTypeHint]}`);
+
+  // ── Link graph context ────────────────────────────────────────────────────
+  const includedNotes = linkedNotes.filter(n => !n.excluded);
+  const depth1Out = includedNotes.filter(n => n.depth === 1 && n.direction === "outgoing");
+  const depth1In  = includedNotes.filter(n => n.depth === 1 && n.direction === "incoming");
+  const deeper    = includedNotes.filter(n => n.depth >= 2);
+
+  const linkGraphSummary: string[] = [];
+  if (depth1Out.length) {
+    linkGraphSummary.push(
+      `  • ${depth1Out.length} outgoing (depth 1) note(s): ${depth1Out.map(n => `"${n.basename}"`).join(", ")} — ` +
+      `these are concepts the author has explicitly referenced; treat them as primary sources`
+    );
+  }
+  if (depth1In.length) {
+    linkGraphSummary.push(
+      `  • ${depth1In.length} incoming (depth 1) note(s): ${depth1In.map(n => `"${n.basename}"`).join(", ")} — ` +
+      `these notes cite the current note; use them for thematic reinforcement, not primary content`
+    );
+  }
+  if (deeper.length) {
+    linkGraphSummary.push(
+      `  • ${deeper.length} note(s) at depth 2+ provide broader context; use sparingly`
+    );
+  }
+
+  // ── Assemble user message ─────────────────────────────────────────────────
+  let userContent = "";
+
+  userContent +=
+    `<document_fingerprint>\n` +
+    structureLines.join("\n") +
+    `\n</document_fingerprint>\n\n`;
+
+  if (linkedContext.trim()) {
+    userContent +=
+      `The vault's link graph has provided the following related notes.\n` +
+      (linkGraphSummary.length
+        ? `Relationship summary:\n${linkGraphSummary.join("\n")}\n\n`
+        : "") +
+      `Full content of linked notes (use this as your knowledge base):\n` +
+      `<linked_notes>\n${linkedContext}\n</linked_notes>\n\n`;
+  }
+
+  if (body.trim()) {
+    userContent +=
+      `Document written so far (everything before the continuation point):\n` +
+      `<document_body>\n${body}\n</document_body>\n\n`;
+  }
+
+  userContent +=
+    `Now continue the document seamlessly from where it ends.\n` +
+    `The assistant message below contains the exact text the continuation must follow — ` +
+    `do NOT repeat it, begin writing what comes next.`;
+
+  return [
+    { role: "system",    content: systemPrompt },
+    { role: "user",      content: userContent },
+    {
+      role:    "assistant",
+      content: tail || "",
+      prefix:  true,
+    },
+  ];
+}
+
+// ─────────────────────────────────────────────
 // Main Plugin
 // ─────────────────────────────────────────────
 
@@ -639,6 +1015,10 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         + trailingSpace
       );
 
+      // ── 2b. Structural analysis of the document ────────────────────────────
+      const folderPath = currentFile.parent?.path ?? "";
+      const docAnalysis = analyzeDocument(fullDoc, currentFile.basename, folderPath);
+
       // ── Capture debug snapshot ──────────────────────────────────────────
       this.lastContextDebug = {
         timestamp:          new Date().toLocaleTimeString(),
@@ -663,49 +1043,13 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       );
 
       // ── 3. Build messages ───────────────────────────────────────────────
-      let userContent = "";
-
-      if (linkedContext.trim()) {
-        userContent +=
-          `The following notes are from the same Obsidian vault and are linked to the current note.\n` +
-          `Each section header tells you the DIRECTION and DEPTH of the relationship:\n` +
-          `  • "outgoing (depth N)" means the current note explicitly links TO that note — treat it as a reference the author has chosen.\n` +
-          `  • "incoming (depth N)" means that note links TO the current note — treat it as context that references this note.\n` +
-          `  • "via X" means the connection is indirect, reached through note X.\n\n` +
-          `<linked_notes>\n${linkedContext}\n</linked_notes>\n\n`;
-      }
-
-      if (body.trim()) {
-        userContent +=
-          `Here is the document written so far (for context):\n\n` +
-          `<document_body>\n${body}\n</document_body>\n\n`;
-      }
-
-      userContent +=
-        `Continue the document naturally from where it ends. ` +
-        `Use the linked notes above to inform the writing — prefer outgoing (depth 1) links as primary references ` +
-        `and incoming links as thematic context. ` +
-        `Output ONLY the continuation text. Do NOT repeat any text already written.`;
-
-      const messages: DeepSeekMessage[] = [
-        {
-          role: "system",
-          content:
-            "You are a writing assistant built into the Obsidian note-taking app. " +
-            "The user will show you a document. Your sole job is to write the next " +
-            "sentences that naturally follow — seamlessly, in the same voice and style. " +
-            "Output the continuation text only. No preamble, no labels, no commentary.",
-        },
-        {
-          role: "user",
-          content: userContent,
-        },
-        {
-          role: "assistant",
-          content: tail || "Here is my continuation:\n\n",
-          prefix: true,
-        },
-      ];
+      const messages = buildMessages({
+        docAnalysis,
+        linkedContext,
+        linkedNotes,
+        body,
+        tail,
+      });
 
       // ── 4. Call API ─────────────────────────────────────────────────────
       const result = await callDeepSeekPrefixCompletion(
