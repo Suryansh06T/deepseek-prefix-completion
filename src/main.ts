@@ -1,4 +1,4 @@
-import { App, Plugin, PluginSettingTab, Setting, requestUrl, MarkdownView, TFile } from 'obsidian';
+import { App, Plugin, PluginSettingTab, Setting, requestUrl, MarkdownView, TFile, Notice } from 'obsidian';
 import { StateField, StateEffect, Transaction, Prec } from "@codemirror/state";
 import { EditorView, keymap, Decoration, WidgetType, ViewPlugin, ViewUpdate } from "@codemirror/view";
 
@@ -207,6 +207,7 @@ export default class DeepSeekFIMPlugin extends Plugin {
             editorCallback: async (editor, view) => {
                 if (!this.settings.apiKey) {
                     this.setStatusBar('DeepSeek: Missing API Key!');
+                    new Notice("DeepSeek: Missing API Key!");
                     return;
                 }
 
@@ -215,9 +216,7 @@ export default class DeepSeekFIMPlugin extends Plugin {
                 // Increment version for this specific request
                 const currentRequestVersion = ++this.requestVersion;
 
-                const doc = editor.getValue();
-                
-                // @ts-ignore
+                // @ts-ignore - Accessing the underlying CodeMirror instance
                 const cmView = view.editor.cm as EditorView;
                 const pos = cmView.state.selection.main.head;
 
@@ -234,20 +233,18 @@ export default class DeepSeekFIMPlugin extends Plugin {
                     );
                 }
 
-                // --- PREFIX EXTRACTION ---
-                // Chat Prefix Completion allows much larger context (up to 64k+). 
+                // --- PREFIX EXTRACTION (Using CodeMirror native state instead of Obsidian's getValue to ensure exact offset matching) ---
                 const SAFE_CHAR_LIMIT = 24000;
-                let prefix = doc.slice(0, pos);
-                
-                if (prefix.length > SAFE_CHAR_LIMIT) {
-                    prefix = prefix.slice(-SAFE_CHAR_LIMIT);
-                }
+                const fromOffset = Math.max(0, pos - SAFE_CHAR_LIMIT);
+                const prefix = cmView.state.sliceDoc(fromOffset, pos);
 
                 // Construct system prompt with academic persona and linked notes
-                const systemPrompt = `You are a rigorous academic assistant helping the user write mathematical notes in Obsidian. 
-Continue the text naturally, matching the user's style. Use rigorous mathematical definitions, theorems, and LaTeX formatting ($...$ and $$...$$).
-Here is the background context from the user's linked atomic notes (Degree 1 links):
-${linkedContext}`;
+                let systemPrompt = `You are a rigorous academic assistant helping the user write mathematical notes in Obsidian. 
+Continue the text naturally, matching the user's style. Use rigorous mathematical definitions, theorems, and LaTeX formatting ($...$ and $$...$$).`;
+                
+                if (linkedContext.trim().length > 0) {
+                    systemPrompt += `\n\nHere is the background context from the user's linked atomic notes:\n${linkedContext}`;
+                }
 
                 try {
                     const response = await requestUrl({
@@ -255,18 +252,18 @@ ${linkedContext}`;
                         method: 'POST',
                         headers: {
                             'Content-Type': 'application/json',
-                            'Authorization': `Bearer ${this.settings.apiKey}`
+                            'Authorization': `Bearer ${this.settings.apiKey.trim()}`
                         },
                         body: JSON.stringify({
                             model: "deepseek-chat",
                             messages: [
                                 { role: "system", content: systemPrompt },
-                                { role: "user", content: "Please continue writing my current note." },
+                                { role: "user", content: "I am writing an academic note in Obsidian. Please directly continue the text strictly from where the assistant leaves off. DO NOT output conversational filler, introductory remarks, or 'Here is the continuation'." },
                                 { role: "assistant", content: prefix, prefix: true }
                             ],
-                            max_tokens: 128,
-                            temperature: 0.2,
-                            stop: ["\n\n\n"] // Prevents it from hallucinating entirely new distant sections
+                            max_tokens: 256,
+                            temperature: 0.1,
+                            stop: ["\n\n\n"] 
                         })
                     });
 
@@ -277,9 +274,8 @@ ${linkedContext}`;
 
                     if (completionText) {
                         // --- OVERLAP REDUCTION (Prevents repeated lines) ---
-                        // FIM models sometimes repeat the text immediately preceding the cursor.
-                        // We check the end of our prefix against the start of the completion to splice it out.
-                        const immediatePrefix = doc.slice(0, pos);
+                        // We use the exact CodeMirror state to get the immediate prefix for flawless matching
+                        const immediatePrefix = cmView.state.sliceDoc(Math.max(0, pos - 256), pos);
                         const maxOverlap = Math.min(immediatePrefix.length, completionText.length, 256);
                         
                         for (let i = maxOverlap; i > 0; i--) {
@@ -290,21 +286,24 @@ ${linkedContext}`;
                             }
                         }
 
-                        // Only render if there's actual text remaining
-                        if (completionText.trim().length > 0) {
+                        // Check if there's actual text remaining after overlap reduction
+                        if (completionText.length > 0) {
                             cmView.dispatch({
                                 effects: setFimText.of({ text: completionText, pos: pos })
                             });
                         } else {
                             this.setStatusBar('DeepSeek: Ready');
+                            new Notice("DeepSeek: Model returned text, but it completely overlapped with your existing text and was ignored.");
                         }
                     } else {
                         this.setStatusBar('DeepSeek: Ready');
+                        new Notice("DeepSeek: Model generated an empty completion.");
                     }
                 } catch (error) {
                     if (this.requestVersion === currentRequestVersion) {
-                        console.error("DeepSeek FIM API Error:", error);
+                        console.error("DeepSeek Chat Prefix API Error:", error);
                         this.setStatusBar('DeepSeek: API Error');
+                        new Notice(`DeepSeek API Error: Check developer console (Ctrl+Shift+I).`);
                         setTimeout(() => this.setStatusBar('DeepSeek: Ready'), 3000);
                     }
                 }
@@ -341,7 +340,7 @@ class DeepSeekSettingTab extends PluginSettingTab {
 
         new Setting(containerEl)
             .setName('DeepSeek API Key')
-            .setDesc('Enter your DeepSeek API key (must be enabled for Beta FIM)')
+            .setDesc('Enter your DeepSeek API key (must be enabled for Beta Chat Prefix)')
             .addText(text => text
                 .setPlaceholder('sk-...')
                 .setValue(this.plugin.settings.apiKey)
