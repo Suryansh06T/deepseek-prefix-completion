@@ -233,17 +233,22 @@ export default class DeepSeekFIMPlugin extends Plugin {
                     );
                 }
 
-                // --- PREFIX EXTRACTION (Using CodeMirror native state instead of Obsidian's getValue to ensure exact offset matching) ---
+                // --- PREFIX EXTRACTION ---
                 const SAFE_CHAR_LIMIT = 24000;
                 const fromOffset = Math.max(0, pos - SAFE_CHAR_LIMIT);
-                const prefix = cmView.state.sliceDoc(fromOffset, pos);
+                let prefix = cmView.state.sliceDoc(fromOffset, pos);
+                
+                // If document is completely empty, provide a space so the API doesn't fail on an empty string
+                if (prefix.length === 0) {
+                    prefix = " "; 
+                }
 
                 // Construct system prompt with academic persona and linked notes
-                let systemPrompt = `You are a rigorous academic assistant helping the user write mathematical notes in Obsidian. 
-Continue the text naturally, matching the user's style. Use rigorous mathematical definitions, theorems, and LaTeX formatting ($...$ and $$...$$).`;
+                let systemPrompt = `You are a highly capable academic assistant. Your task is to continue the user's mathematical note.
+You MUST output ONLY the direct continuation of the text. Do not repeat the existing text. Do not output any conversational filler or markdown wrappers unless they are part of the text itself.`;
                 
                 if (linkedContext.trim().length > 0) {
-                    systemPrompt += `\n\nHere is the background context from the user's linked atomic notes:\n${linkedContext}`;
+                    systemPrompt += `\n\nBackground context from linked atomic notes:\n${linkedContext}`;
                 }
 
                 try {
@@ -258,25 +263,27 @@ Continue the text naturally, matching the user's style. Use rigorous mathematica
                             model: "deepseek-chat",
                             messages: [
                                 { role: "system", content: systemPrompt },
-                                { role: "user", content: "I am writing an academic note in Obsidian. Please directly continue the text strictly from where the assistant leaves off. DO NOT output conversational filler, introductory remarks, or 'Here is the continuation'." },
+                                { role: "user", content: "Continue the exact mathematical text strictly from where the assistant's message ends." },
                                 { role: "assistant", content: prefix, prefix: true }
                             ],
                             max_tokens: 256,
-                            temperature: 0.1,
-                            stop: ["\n\n\n"] 
+                            temperature: 0.2
                         })
                     });
+
+                    // Log to Obsidian Dev Console (Ctrl+Shift+I) for debugging silent failures
+                    console.log("DeepSeek FIM API Response:", response.json);
 
                     // If a new request was triggered while this one was fetching, discard this result.
                     if (this.requestVersion !== currentRequestVersion) return;
 
-                    let completionText = response.json.choices[0].message.content;
+                    let completionText = response.json.choices?.[0]?.message?.content || "";
 
                     if (completionText) {
                         // --- OVERLAP REDUCTION (Prevents repeated lines) ---
-                        // We use the exact CodeMirror state to get the immediate prefix for flawless matching
-                        const immediatePrefix = cmView.state.sliceDoc(Math.max(0, pos - 256), pos);
-                        const maxOverlap = Math.min(immediatePrefix.length, completionText.length, 256);
+                        // Increased the overlap check window from 256 to 1024 to catch larger repeated blocks
+                        const immediatePrefix = cmView.state.sliceDoc(Math.max(0, pos - 1024), pos);
+                        const maxOverlap = Math.min(immediatePrefix.length, completionText.length, 1024);
                         
                         for (let i = maxOverlap; i > 0; i--) {
                             const endOfPrefix = immediatePrefix.slice(-i);
@@ -287,7 +294,7 @@ Continue the text naturally, matching the user's style. Use rigorous mathematica
                         }
 
                         // Check if there's actual text remaining after overlap reduction
-                        if (completionText.length > 0) {
+                        if (completionText.trim().length > 0) {
                             cmView.dispatch({
                                 effects: setFimText.of({ text: completionText, pos: pos })
                             });
@@ -297,7 +304,8 @@ Continue the text naturally, matching the user's style. Use rigorous mathematica
                         }
                     } else {
                         this.setStatusBar('DeepSeek: Ready');
-                        new Notice("DeepSeek: Model generated an empty completion.");
+                        const finishReason = response.json.choices?.[0]?.finish_reason || "unknown";
+                        new Notice(`DeepSeek: Model generated an empty completion. (Finish reason: ${finishReason})`);
                     }
                 } catch (error) {
                     if (this.requestVersion === currentRequestVersion) {
