@@ -349,12 +349,11 @@ function buildKeymap(plugin: DeepSeekCompletionPlugin): Extension {
       {
         key: "Tab",
         run(view: EditorView): boolean {
-          // Guard: field may not exist on this view if extension failed to load
           let ghost: GhostPayload | null = null;
           try { ghost = view.state.field(ghostStateField); } catch { return false; }
-          if (!ghost || !ghost.text) return false; // pass Tab through to Obsidian
+          if (!ghost || !ghost.text) return false;
           plugin.acceptNextSentence(view);
-          return true; // consumed — do NOT indent
+          return true;
         },
       },
       {
@@ -473,47 +472,22 @@ function splitSentences(text: string): string[] {
 // ─────────────────────────────────────────────
 
 interface DocumentAnalysis {
-  /** Bare filename without extension */
   filename: string;
-  /** Folder path within the vault, empty string if root */
   folderPath: string;
-  /** True if a YAML frontmatter block was detected */
   hasFrontmatter: boolean;
-  /** Values from the `tags:` frontmatter key */
   frontmatterTags: string[];
-  /** All other YAML keys present (e.g. "aliases", "date", "type") */
   frontmatterKeys: string[];
-  /** Every heading found above the cursor, in document order */
   headingsAboveCursor: string[];
-  /** The nearest heading the cursor sits under (null if none) */
   currentSectionHeading: string | null;
-  /** Markdown depth of that heading (1–6), null if none */
   currentSectionDepth: number | null;
-  /** Dominant list style used in the document */
   dominantListStyle: "bullets" | "numbered" | "mixed" | "none";
-  /** Whether Obsidian callout blocks (> [!...]) are used */
   hasCallouts: boolean;
-  /** Whether fenced code blocks appear */
   hasCodeBlocks: boolean;
-  /** Whether block-quotes (non-callout) appear */
   hasBlockquotes: boolean;
-  /** Whether [[wikilinks]] appear at all */
   hasWikilinks: boolean;
-  /** Rough wikilink density relative to word count */
   wikilinkDensity: "sparse" | "moderate" | "heavy";
-  /** Average word count across paragraphs (blank-line separated) */
   avgWordsPerParagraph: number;
-  /**
-   * Inferred writing register.
-   * Heuristic: long sentences + rare contractions → formal;
-   * short sentences + contractions + first-person → casual;
-   * code/maths + headings → technical.
-   */
   estimatedRegister: "formal" | "casual" | "technical" | "mixed";
-  /**
-   * Loose note-type guess used to frame instructions.
-   * Derived from filename patterns and frontmatter.
-   */
   noteTypeHint:
     | "daily note"
     | "meeting note"
@@ -548,7 +522,6 @@ function analyzeDocument(
         if (!m) continue;
         const key = m[1].toLowerCase();
         if (key !== "tags") frontmatterKeys.push(key);
-        // Parse tags in multiple formats: tags: [a, b] or tags:\n  - a
         if (key === "tags") {
           const inlineTags = fl.match(/\[([^\]]+)\]/);
           if (inlineTags) {
@@ -779,31 +752,6 @@ function buildMessages({
   };
   structureLines.push(`\nNote-type guidance: ${noteTypeGuidance[a.noteTypeHint]}`);
 
-  // ── Link graph context ────────────────────────────────────────────────────
-  const includedNotes = linkedNotes.filter(n => !n.excluded);
-  const depth1Out = includedNotes.filter(n => n.depth === 1 && n.direction === "outgoing");
-  const depth1In  = includedNotes.filter(n => n.depth === 1 && n.direction === "incoming");
-  const deeper    = includedNotes.filter(n => n.depth >= 2);
-
-  const linkGraphSummary: string[] = [];
-  if (depth1Out.length) {
-    linkGraphSummary.push(
-      `  • ${depth1Out.length} outgoing (depth 1) note(s): ${depth1Out.map(n => `"${n.basename}"`).join(", ")} — ` +
-      `these are concepts the author has explicitly referenced; treat them as primary sources`
-    );
-  }
-  if (depth1In.length) {
-    linkGraphSummary.push(
-      `  • ${depth1In.length} incoming (depth 1) note(s): ${depth1In.map(n => `"${n.basename}"`).join(", ")} — ` +
-      `these notes cite the current note; use them for thematic reinforcement, not primary content`
-    );
-  }
-  if (deeper.length) {
-    linkGraphSummary.push(
-      `  • ${deeper.length} note(s) at depth 2+ provide broader context; use sparingly`
-    );
-  }
-
   // ── Assemble user message ─────────────────────────────────────────────────
   let userContent = "";
 
@@ -812,14 +760,32 @@ function buildMessages({
     structureLines.join("\n") +
     `\n</document_fingerprint>\n\n`;
 
+  // ── Linked-note context (JSON graph) ─────────────────────────────────────
   if (linkedContext.trim()) {
     userContent +=
-      `The vault's link graph has provided the following related notes.\n` +
-      (linkGraphSummary.length
-        ? `Relationship summary:\n${linkGraphSummary.join("\n")}\n\n`
-        : "") +
-      `Full content of linked notes (use this as your knowledge base):\n` +
-      `<linked_notes>\n${linkedContext}\n</linked_notes>\n\n`;
+      `The vault's link graph is provided below as structured JSON.\n\n` +
+      `Schema guide:\n` +
+      `  _meta                  — graph summary (degree counts, direction legend)\n` +
+      `  context_map[]          — every included note, sorted by degree\n` +
+      `    .degree              — hops from the root note (1 = direct link, 2 = via intermediary)\n` +
+      `    .direction           — "outgoing": the root-note chain links TO this note (primary source);\n` +
+      `                           "incoming": this note links back to the root (thematic reinforcement)\n` +
+      `    .via                 — title of the intermediate note through which depth-2+ notes were reached\n` +
+      `    .relations           — { "ParentNoteTitle": "outgoing"|"incoming" } — explicit graph edge\n` +
+      `    .truncated           — true when content was cut to chars_included out of chars_total\n` +
+      `    .chars_included      — characters actually provided in .content\n` +
+      `    .chars_total         — full size of the note on disk\n` +
+      `    .content             — Markdown body of the note (may be truncated)\n` +
+      `  excluded_nodes[]       — notes found in the graph but omitted due to the per-degree file cap\n\n` +
+      `Weighting guidance for continuation quality:\n` +
+      `  • degree 1 + direction "outgoing" → highest relevance; treat these as primary sources;\n` +
+      `    weave their concepts, facts, and vocabulary directly into the continuation\n` +
+      `  • degree 1 + direction "incoming" → thematic reinforcement; use for tone/framing,\n` +
+      `    do not copy their content wholesale\n` +
+      `  • degree 2+                       → broader conceptual context; reference sparingly\n` +
+      `  • excluded_nodes                  → these exist in the vault but were not provided;\n` +
+      `    you may reference their titles as [[wikilinks]] if they are clearly relevant\n\n` +
+      `<linked_notes_json>\n${linkedContext}\n</linked_notes_json>\n\n`;
   }
 
   if (body.trim()) {
@@ -868,7 +834,6 @@ export default class DeepSeekCompletionPlugin extends Plugin {
   async onload() {
     await this.loadSettings();
 
-    // Create a single status bar item that lives for the plugin's lifetime.
     this.statusBarEl = this.addStatusBarItem();
     this.statusBarEl.addClass("dsc-status");
 
@@ -903,11 +868,6 @@ export default class DeepSeekCompletionPlugin extends Plugin {
 
   // ── Status bar helpers ─────────────────────
 
-  /**
-   * Set the status bar text.
-   * @param text  Message to display (empty string clears it).
-   * @param autoClearMs  If > 0, automatically clear after this many ms.
-   */
   private setStatus(text: string, autoClearMs = 0): void {
     if (this.statusClearTimer !== null) {
       clearTimeout(this.statusClearTimer);
@@ -1015,8 +975,8 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         + trailingSpace
       );
 
-      // ── 2b. Structural analysis of the document ────────────────────────────
-      const folderPath = currentFile.parent?.path ?? "";
+      // ── 2b. Structural analysis of the document ─────────────────────────
+      const folderPath  = currentFile.parent?.path ?? "";
       const docAnalysis = analyzeDocument(fullDoc, currentFile.basename, folderPath);
 
       // ── Capture debug snapshot ──────────────────────────────────────────
@@ -1098,7 +1058,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         return;
       }
 
-      // ── 7. Show ghost text ───────────────────────────────────────────────
+      // ── 7. Show ghost text ──────────────────────────────────────────────
       this.sentences   = splitSentences(completion);
       this.sentenceIdx = 0;
 
@@ -1119,9 +1079,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     }
   }
 
-  // ── Linked-note context builder ────────────
-
-  // ── Link graph helpers ────────────────────
+  // ── Link graph helpers ─────────────────────
 
   /** Files that `file` explicitly links to (outgoing). Only .md files. */
   private getOutgoingFiles(file: TFile): TFile[] {
@@ -1173,7 +1131,6 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     const queue:   QueueItem[] = [];
     const notes:   LinkedNoteInfo[] = [];
 
-    // Per-depth file counters (keyed by depth, capped per setting).
     const fileCountByDepth = new Map<number, number>();
     const fileCapForDepth  = (d: number) => d === 1 ? maxFilesDepth1 : maxFilesDepth2Plus;
     const charCapForDepth  = (d: number) =>
@@ -1197,7 +1154,6 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       if (visited.has(item.file.path)) continue;
       visited.add(item.file.path);
 
-      // ── Only .md files ──────────────────────────────────────────────────
       if (item.file.extension !== "md") continue;
 
       // ── Per-depth file cap ──────────────────────────────────────────────
@@ -1205,7 +1161,6 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       const cap        = fileCapForDepth(item.depth);
 
       if (depthCount >= cap) {
-        // Record as excluded so the debug modal shows it
         notes.push({
           path:       item.file.path,
           basename:   item.file.basename,
@@ -1260,90 +1215,100 @@ export default class DeepSeekCompletionPlugin extends Plugin {
   }
 
   /**
-   * Formats collected linked notes into a structured context string that
-   * makes the relationship graph legible to the model.
+   * Formats collected linked notes as a structured JSON document that mirrors
+   * the shape produced by obsidian_context.py's build_context_document().
    *
-   * Layout:
-   *   Depth-1 outgoing → notes this file deliberately references
-   *   Depth-1 incoming → notes that cite this file (backlinks)
-   *   Depth-2+ grouped by the intermediate "via" note, direction labelled
+   * Fields per entry:
+   *   title, vault_path, file_type, degree, is_root,
+   *   direction, via, relations, truncated,
+   *   chars_included, chars_total, content
+   *
+   * Top-level keys:
+   *   _meta        — graph summary (counts, legend)
+   *   context_map  — included notes sorted by degree then title
+   *   excluded_nodes (optional) — notes omitted by the per-degree file cap
    */
   private formatLinkedContext(currentBasename: string, notes: LinkedNoteInfo[]): string {
     if (notes.length === 0) return "";
 
-    const sections: string[] = [];
+    const active   = notes.filter(n => !n.excluded);
+    const excluded = notes.filter(n => n.excluded);
 
-    // ── Group by depth — only included notes go to the model ─────────────
-    const active    = notes.filter(n => !n.excluded);
-    const depth1Out = active.filter(n => n.depth === 1 && n.direction === "outgoing");
-    const depth1In  = active.filter(n => n.depth === 1 && n.direction === "incoming");
-    const deeper    = active.filter(n => n.depth >= 2);
+    // ── Per-degree counts ─────────────────────────────────────────────────
+    const notesByDegree: Record<string, number> = {};
+    for (const n of active) {
+      const k = String(n.depth);
+      notesByDegree[k] = (notesByDegree[k] ?? 0) + 1;
+    }
 
-    const excluded  = notes.filter(n => n.excluded);
-    const excNames  = excluded.map(n => n.basename).join(", ");
+    // ── context_map entries ───────────────────────────────────────────────
+    // Sort: ascending degree, then alphabetically by title for determinism.
+    const sorted = [...active].sort(
+      (a, b) => a.depth - b.depth || a.basename.localeCompare(b.basename)
+    );
 
-    const noteBlock = (n: LinkedNoteInfo) => {
-      const truncNote = n.truncated
-        ? `\n[Note truncated: showing first ${n.charsTaken} of ${n.totalChars} chars]`
-        : "";
-      return `### ${n.basename}${truncNote}\n${n.snippet}`;
+    const contextMap = sorted.map(n => {
+      /**
+       * relations mirrors Python's shape: { "ParentNoteTitle": "outgoing"|"incoming" }
+       * depth-1  → parent is the root note itself
+       * depth-2+ → parent is the intermediate "via" note
+       */
+      const relations: Record<string, string> = {};
+      const parentTitle = n.depth === 1 ? currentBasename : (n.via ?? currentBasename);
+      relations[parentTitle] = n.direction;
+
+      return {
+        title:         n.basename,
+        vault_path:    n.path,
+        file_type:     "md",
+        degree:        n.depth,
+        is_root:       false,
+        direction:     n.direction,
+        via:           n.via ?? null,
+        relations,
+        truncated:     n.truncated,
+        chars_included: n.charsTaken,
+        chars_total:   n.totalChars,
+        content:       n.snippet,
+      };
+    });
+
+    // ── excluded stubs ────────────────────────────────────────────────────
+    const excludedStubs = excluded.map(n => ({
+      title:      n.basename,
+      vault_path: n.path,
+      file_type:  "md",
+      degree:     n.depth,
+      direction:  n.direction,
+      via:        n.via ?? null,
+      excluded:   true,
+      reason:     "per-degree file cap reached — increase 'Max files' in plugin settings",
+    }));
+
+    // ── Assemble final document ───────────────────────────────────────────
+    const doc: Record<string, unknown> = {
+      _meta: {
+        root_note:       currentBasename,
+        total_included:  active.length,
+        total_excluded:  excluded.length,
+        notes_per_degree: notesByDegree,
+        direction_legend: {
+          outgoing: "the root-note chain links TO this note — treat as a primary source",
+          incoming: "this note links back toward the root — use for thematic reinforcement",
+        },
+        degree_legend:
+          "degree 1 = directly linked to root; degree 2 = reached via one intermediate note; etc.",
+        weighting:
+          "degree 1 outgoing > degree 1 incoming > degree 2 outgoing > degree 2 incoming > deeper",
+      },
+      context_map: contextMap,
     };
 
-    if (depth1Out.length > 0) {
-      sections.push(
-        `## Notes referenced BY "${currentBasename}" — outgoing, depth 1\n` +
-        `(The author of the current note has explicitly linked to these)\n\n` +
-        depth1Out.map(noteBlock).join("\n\n")
-      );
+    if (excludedStubs.length > 0) {
+      doc["excluded_nodes"] = excludedStubs;
     }
 
-    if (depth1In.length > 0) {
-      sections.push(
-        `## Notes that reference "${currentBasename}" — incoming, depth 1\n` +
-        `(These notes link to the current note; they provide thematic context)\n\n` +
-        depth1In.map(noteBlock).join("\n\n")
-      );
-    }
-
-    if (deeper.length > 0) {
-      // Group deeper notes by their "via" intermediary
-      const byVia = new Map<string, LinkedNoteInfo[]>();
-      for (const n of deeper) {
-        const key = n.via ?? "unknown";
-        if (!byVia.has(key)) byVia.set(key, []);
-        byVia.get(key)!.push(n);
-      }
-
-      for (const [via, group] of byVia) {
-        const out = group.filter(n => n.direction === "outgoing");
-        const inc = group.filter(n => n.direction === "incoming");
-        const depth = group[0].depth;
-
-        if (out.length > 0) {
-          sections.push(
-            `## Notes referenced by "${via}" — outgoing, depth ${depth} (via "${via}")\n` +
-            out.map(noteBlock).join("\n\n")
-          );
-        }
-        if (inc.length > 0) {
-          sections.push(
-            `## Notes that reference "${via}" — incoming, depth ${depth} (via "${via}")\n` +
-            inc.map(noteBlock).join("\n\n")
-          );
-        }
-      }
-    }
-
-    if (excluded.length > 0) {
-      sections.push(
-        `## Excluded notes (file cap reached — not included in context)\n` +
-        `The following ${excluded.length} note(s) were found in the link graph but omitted ` +
-        `because the per-degree file limit was reached: ${excNames}.\n` +
-        `Adjust "Max files depth 1 / depth 2+" in plugin settings to include more.`
-      );
-    }
-
-    return sections.join("\n\n");
+    return JSON.stringify(doc, null, 2);
   }
 
   // ── Utilities ──────────────────────────────
@@ -1426,7 +1391,7 @@ class DeepSeekSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Link degree")
-      .setDesc("Hops to follow when gathering context. 1 = direct links, 2 = links of links.")
+      .setDesc("Hops to follow when gathering context. 1 = direct links only, 2 = links of links.")
       .addSlider((s) =>
         s.setLimits(1, 4, 1)
           .setValue(this.plugin.settings.linkDegree)
