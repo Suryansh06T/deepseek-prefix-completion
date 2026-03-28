@@ -1036,7 +1036,10 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       }
 
       // ── 6. Strip echoed prefix ──────────────────────────────────────────
-      let completion = result.content;
+      // let completion = result.content;
+      // DeepSeek sometimes double-escapes backslashes (e.g. \\mathbf → \mathbf).
+      // Normalise before any further processing.
+      let completion = result.content.replace(/\\\\/g, "\\");
 
       if (tail && completion.startsWith(tail)) {
         completion = completion.slice(tail.length);
