@@ -773,11 +773,18 @@ export default class DeepSeekCompletionPlugin extends Plugin {
 
     // Structured partitions for highly efficient JSON payload
     const contextData = {
-      _meta: { instruction: "Utilize these vault notes to mirror the author's knowledge graph. Links arrays map the vault topology." },
-      degree_1_incoming_full: [] as { title: string; content: string }[],
-      degree_1_outgoing_full: [] as { title: string; content: string }[],
-      degree_2_network_metadata: [] as { title: string; in_links: string[]; out_links: string[] }[],
-      semantic_full_with_metadata: [] as { title: string; content: string; in_links: string[]; out_links: string[] }[],
+      _meta: { 
+        instruction: "You are provided with a topological and semantic subgraph of the user's knowledge vault. Use this context to emulate their atomic note-taking style and link to existing concepts.",
+        schema_definitions: {
+          is_truncated: "If true, the note's content was mathematically truncated to fit the context window. Do not assume the text ends abruptly.",
+          content_status: "Explains if the text was completely omitted to save tokens, leaving only structural graph edges (in_links/out_links) for mapping awareness.",
+          semantic_network_titles: "A list of mathematically similar notes represented only by their titles for conceptual awareness."
+        }
+      },
+      degree_1_incoming_full: [] as { title: string; content: string; is_truncated: boolean }[],
+      degree_1_outgoing_full: [] as { title: string; content: string; is_truncated: boolean }[],
+      degree_2_network_metadata: [] as { title: string; content_status: string; in_links: string[]; out_links: string[] }[],
+      semantic_full_with_metadata: [] as { title: string; content: string; is_truncated: boolean; in_links: string[]; out_links: string[] }[],
       semantic_network_titles: [] as string[],
     };
 
@@ -801,13 +808,15 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     for (const n of incomingN1) {
       const fullText = await this.app.vault.cachedRead(n);
       const snippet = fullText.slice(0, this.settings.maxCharsPerFullNote);
+      const isTruncated = snippet.length < fullText.length;
+      
       debugNotes.push({
         path: n.path, basename: n.basename, source: "topology-degree-1-incoming",
         charsTaken: snippet.length + n.basename.length, // Approximate JSON footprint contribution
         totalChars: n.stat.size, // Exact file size, computationally cheaper
-        snippet, truncated: snippet.length < fullText.length, edgeMetadataIncluded: false
+        snippet, truncated: isTruncated, edgeMetadataIncluded: false
       });
-      contextData.degree_1_incoming_full.push({ title: n.basename, content: snippet });
+      contextData.degree_1_incoming_full.push({ title: n.basename, content: snippet, is_truncated: isTruncated });
       n1Files.push(n);
     }
 
@@ -832,14 +841,16 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     for (const n of scoredOutgoing) {
       const fullText = await this.app.vault.cachedRead(n.file);
       const snippet = fullText.slice(0, this.settings.maxCharsPerFullNote);
+      const isTruncated = snippet.length < fullText.length;
+      
       debugNotes.push({
         path: n.file.path, basename: n.file.basename, source: "topology-degree-1-outgoing",
         proximityScore: n.proximityScore, 
         charsTaken: snippet.length + n.file.basename.length,
         totalChars: n.file.stat.size,
-        snippet, truncated: snippet.length < fullText.length, edgeMetadataIncluded: false
+        snippet, truncated: isTruncated, edgeMetadataIncluded: false
       });
-      contextData.degree_1_outgoing_full.push({ title: n.file.basename, content: snippet });
+      contextData.degree_1_outgoing_full.push({ title: n.file.basename, content: snippet, is_truncated: isTruncated });
       n1Files.push(n.file);
     }
 
@@ -876,7 +887,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
             totalChars: file.stat.size, // Full size of file we saved ourselves from sending
             snippet: "", truncated: true, edgeMetadataIncluded: true
           });
-          contextData.degree_2_network_metadata.push({ title: file.basename, ...meta });
+          contextData.degree_2_network_metadata.push({ title: file.basename, content_status: "omitted (metadata only)", ...meta });
        }
     }
 
@@ -915,7 +926,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
             edgeMetadataIncluded = true;
             semFullCount++;
             
-            contextData.semantic_full_with_metadata.push({ title: file.basename, content: snippet, ...meta });
+            contextData.semantic_full_with_metadata.push({ title: file.basename, content: snippet, is_truncated: truncated, ...meta });
           } else if (semNamesCount < this.settings.semanticTopNNamesOnly) {
             truncated = true;
             charsTaken = file.basename.length; // Array of titles footprint
