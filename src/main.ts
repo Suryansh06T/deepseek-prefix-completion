@@ -1,4 +1,4 @@
-/**
+/*/**
  * DeepSeek Prefix Completion Plugin for Obsidian
  *
  * Hybrid Context Engine:
@@ -649,7 +649,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         workerTimeMs
       };
 
-      const messages = this.buildPrompt(body, tail, contextJson);
+      const messages = this.buildPrompt(body, tail, contextJson, currentFile.basename);
       this.setStatus("streaming from deepseek...");
 
       // ── Streamed API Execution ──
@@ -831,6 +831,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
 
     const contextData = {
       _meta: { 
+        current_note: startFile.basename,
         instruction: "You are provided with a topological and semantic subgraph of the user's knowledge vault. Use this context to emulate their atomic note-taking style and link to existing concepts.",
         schema_definitions: {
           is_truncated: "If true, the note's content was mathematically truncated to fit the context window. Do not assume the text ends abruptly.",
@@ -845,7 +846,8 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       semantic_network_titles: [] as string[],
     };
 
-    const n1Files: TFile[] = []; 
+    const n1Files_Incoming: TFile[] = [];
+    const n1Files_Outgoing: TFile[] = []; 
     const resolvedLinks = this.app.metadataCache.resolvedLinks;
 
     // ─────────────────────────────────────────────
@@ -874,7 +876,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         snippet, truncated: isTruncated, edgeMetadataIncluded: false
       });
       contextData.degree_1_incoming_full.push({ title: n.basename, content: snippet, is_truncated: isTruncated });
-      n1Files.push(n);
+      n1Files_Incoming.push(n);
     }
 
     // ─────────────────────────────────────────────
@@ -908,14 +910,20 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         snippet, truncated: isTruncated, edgeMetadataIncluded: false
       });
       contextData.degree_1_outgoing_full.push({ title: n.file.basename, content: snippet, is_truncated: isTruncated });
-      n1Files.push(n.file);
+      n1Files_Outgoing.push(n.file);
     }
 
     // ─────────────────────────────────────────────
     // 2. Topology Phase (N_2) - Graph Metadata Only
     // ─────────────────────────────────────────────
     const n2Paths = new Set<string>();
-    for (const n1 of n1Files) {
+    
+    // Feature Request: Prioritize outgoing link's degree 2 links.
+    // Iterating over n1Files_Outgoing first guarantees they enter the Set earlier,
+    // thereby being preserved by the slice restriction down below.
+    const prioritizedN1Files = [...n1Files_Outgoing, ...n1Files_Incoming];
+
+    for (const n1 of prioritizedN1Files) {
       const cache = this.app.metadataCache.getFileCache(n1);
       for (const link of [...(cache?.links ?? []), ...(cache?.embeds ?? [])]) {
          const dest = this.app.metadataCache.getFirstLinkpathDest(link.link, n1.path);
@@ -1013,9 +1021,9 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     };
   }
 
-  private buildPrompt(body: string, tail: string, contextJson: string): DeepSeekMessage[] {
+  private buildPrompt(body: string, tail: string, contextJson: string, currentFileTitle: string): DeepSeekMessage[] {
     const sys = "You are an expert writing assistant in Obsidian. Continue the note exactly from the end. NEVER repeat existing text. Use the provided JSON knowledge graph to weave in concepts and [[wikilinks]] seamlessly. Match the academic, rigorous style.";
-    let user = "";
+    let user = `[Current Note: ${currentFileTitle}]\n\n`;
     if (contextJson.length > 20) user += `<vault_context>\n${contextJson}\n</vault_context>\n\n`;
     if (body) user += `<document_body>\n${body}\n</document_body>\n\n`;
     user += `Continue the text exactly where the assistant message ends.`;
