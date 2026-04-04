@@ -15,6 +15,7 @@ import {
   PluginSettingTab,
   Setting,
   TFile,
+  CachedMetadata,
 } from "obsidian";
 
 import {
@@ -93,11 +94,11 @@ class DiagnosticModal extends Modal {
     contentEl.createEl("h2", { 
       text: "DeepSeek API Diagnostic", 
       cls: "setting-item-name",
-      attr: { style: "color: var(--text-error); margin-bottom: 8px;" } 
+      attr: { style: "color: var(--text-error); margin-bottom: 8px; font-weight: normal;" } 
     });
 
     const subtitle = contentEl.createEl("p", { cls: "setting-item-description" });
-    subtitle.innerHTML = `The model returned an empty completion. Finish reason: <code style="color: var(--text-warning); font-weight: bold;">${this.finishReason}</code>`;
+    subtitle.innerHTML = `The model returned an empty completion. Finish reason: <code style="color: var(--text-warning); font-weight: normal;">${this.finishReason}</code>`;
 
     // Code block for raw response
     const codeBlockWrapper = contentEl.createEl("div");
@@ -107,7 +108,7 @@ class DiagnosticModal extends Modal {
     pre.style.cssText =
       "background: var(--background-primary-alt); padding: 16px; border-radius: 8px;" +
       "border: 1px solid var(--background-modifier-border); overflow: auto; max-height: 250px;" +
-      "font-family: var(--font-monospace); font-size: 12px; white-space: pre-wrap; word-break: break-all;";
+      "font-family: var(--font-monospace); font-size: 12px; white-space: pre-wrap; word-break: break-all; font-weight: normal;";
     
     // Attempt to pretty-print the JSON for readability
     let formattedResponse = this.rawText;
@@ -120,7 +121,7 @@ class DiagnosticModal extends Modal {
 
     // Copy Button
     const copyBtn = codeBlockWrapper.createEl("button", { text: "Copy JSON" });
-    copyBtn.style.cssText = "position: absolute; top: 8px; right: 8px; font-size: 11px; padding: 4px 8px; cursor: pointer;";
+    copyBtn.style.cssText = "position: absolute; top: 8px; right: 8px; font-size: 11px; padding: 4px 8px; cursor: pointer; font-weight: normal;";
     copyBtn.onclick = () => {
       navigator.clipboard.writeText(formattedResponse);
       copyBtn.textContent = "Copied!";
@@ -135,6 +136,7 @@ class DiagnosticModal extends Modal {
     const calloutTitle = callout.createEl("div", { cls: "callout-title" });
     calloutTitle.createEl("div", { cls: "callout-icon" }).innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-info"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>`;
     calloutTitle.createEl("div", { cls: "callout-title-inner", text: "Common Troubleshooting" });
+    calloutTitle.style.fontWeight = "normal";
     
     const calloutContent = callout.createEl("div", { cls: "callout-content" });
     const ul = calloutContent.createEl("ul", { cls: "setting-item-description" });
@@ -143,7 +145,7 @@ class DiagnosticModal extends Modal {
     
     ul.createEl("li").innerHTML = `<code>finish_reason: "stop"</code> — Model perceived completion. Try placing the cursor <em>inside</em> an unfinished sentence rather than at a blank line.`;
     ul.createEl("li").innerHTML = `<code>finish_reason: "length"</code> — Token limits hit immediately. Try reducing "Prefix tail chars" in settings.`;
-    ul.createEl("li").innerHTML = `<strong>HTTP Errors</strong> (4xx/5xx) — Double check your API key and network connection.`;
+    ul.createEl("li").innerHTML = `<span style="color: var(--text-normal);">HTTP Errors</span> (4xx/5xx) — Double check your API key and network connection.`;
 
     // Footer Actions
     const actions = contentEl.createEl("div", { cls: "setting-item-control" });
@@ -151,6 +153,7 @@ class DiagnosticModal extends Modal {
     actions.style.justifyContent = "flex-end";
     
     const closeBtn = actions.createEl("button", { text: "Dismiss", cls: "mod-cta" });
+    closeBtn.style.fontWeight = "normal";
     closeBtn.onclick = () => this.close();
   }
 
@@ -193,16 +196,25 @@ class ContextDebugModal extends Modal {
   onOpen() {
     const { contentEl, info } = this;
     contentEl.empty();
-    contentEl.createEl("h3", { text: "DeepSeek — Hybrid Context Debug" });
     
+    const header = contentEl.createEl("h3", { text: "DeepSeek — Hybrid Context Debug" });
+    header.style.fontWeight = "normal";
+    
+    // Mathematical Breakdown Metrics
+    const approxTokens = Math.round(info.payloadChars / 4);
+    const d1InCount = info.contextNotes.filter(n => n.source === "topology-degree-1-incoming").length;
+    const d1OutCount = info.contextNotes.filter(n => n.source === "topology-degree-1-outgoing").length;
+    const d2Count = info.contextNotes.filter(n => n.source === "topology-degree-2").length;
+    const semCount = info.contextNotes.filter(n => n.source === "semantic").length;
+
     // Overview grid
     const infoGrid = contentEl.createEl("div");
-    infoGrid.style.cssText = "display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 16px; font-size: 13px;";
+    infoGrid.style.cssText = "display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 20px; font-size: 13px; font-weight: normal;";
     
-    infoGrid.createEl("div").innerHTML = `<strong>File:</strong> <span style="color:var(--text-muted)">${info.currentFile}</span>`;
-    infoGrid.createEl("div").innerHTML = `<strong>Embeddings:</strong> <span style="color:var(--text-muted)">${info.scStatus}</span>`;
-    infoGrid.createEl("div").innerHTML = `<strong>Total Payload Size:</strong> <span style="color:var(--color-green); font-family:var(--font-monospace)">${info.payloadChars} chars</span>`;
-    infoGrid.createEl("div").innerHTML = `<strong>Graph Nodes Found:</strong> <span style="color:var(--text-muted)">${info.contextNotes.length}</span>`;
+    infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">File:</span> ${info.currentFile}`;
+    infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">Embeddings:</span> ${info.scStatus}`;
+    infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">Payload Size:</span> ${info.payloadChars} chars <span style="color:var(--text-muted)">(~${approxTokens} tokens)</span>`;
+    infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">Graph Composition:</span> ${d1InCount} in, ${d1OutCount} out, ${d2Count} meta, ${semCount} sem`;
 
     if (info.contextNotes.length === 0) {
       contentEl.createEl("p", { text: "No context notes found.", cls: "setting-item-description" });
@@ -215,7 +227,7 @@ class ContextDebugModal extends Modal {
     const hrow = noteTable.createEl("tr");
     ["Note", "Reason Included", "Footprint / File Size", "Edges", "P(v)"].forEach(h => {
       const th = hrow.createEl("th", { text: h });
-      th.style.cssText = "text-align:left; padding:6px; border-bottom:1px solid var(--background-modifier-border); font-size:11px; color:var(--text-muted); font-weight:600;";
+      th.style.cssText = "text-align:left; padding:8px 6px; border-bottom:1px solid var(--background-modifier-border); font-size:11px; color:var(--text-muted); font-weight:normal;";
     });
 
     for (const n of info.contextNotes) {
@@ -223,26 +235,32 @@ class ContextDebugModal extends Modal {
       
       let reasonText = "";
       let badgeColor = "";
+      let badgeBg = "";
       
+      // Pastel color palette mappings
       if (n.source === "topology-degree-1-incoming") { 
         reasonText = "Degree-1 (Incoming)"; 
-        badgeColor = "var(--color-blue)"; 
+        badgeColor = "#8ab4f8"; // Pastel Blue
+        badgeBg = "rgba(138, 180, 248, 0.15)"; 
       } else if (n.source === "topology-degree-1-outgoing") { 
         reasonText = "Degree-1 (Outgoing)"; 
-        badgeColor = "var(--color-green)"; 
+        badgeColor = "#81c995"; // Pastel Green
+        badgeBg = "rgba(129, 201, 149, 0.15)"; 
       } else if (n.source === "topology-degree-2") { 
         reasonText = "Degree-2 (Meta Only)"; 
-        badgeColor = "var(--color-purple)"; 
+        badgeColor = "#c58af9"; // Pastel Purple
+        badgeBg = "rgba(197, 138, 249, 0.15)"; 
       } else if (n.source === "semantic") { 
         reasonText = n.truncated && n.snippet.length === 0 ? "Embedding (Title Only)" : "Embedding (Full)"; 
-        badgeColor = "var(--color-orange)"; 
+        badgeColor = "#fca311"; // Pastel Orange
+        badgeBg = "rgba(252, 163, 17, 0.15)"; 
       }
 
       const fractionText = `${n.charsTaken} / ${n.totalChars} ${n.truncated ? "(Trunc)" : "(Full)"}`;
       
       const cells = [
         n.basename,
-        reasonText, // Will be replaced by badge below
+        reasonText,
         fractionText,
         n.edgeMetadataIncluded ? "Yes" : "No",
         n.proximityScore ? n.proximityScore.toFixed(3) : "—"
@@ -250,20 +268,21 @@ class ContextDebugModal extends Modal {
 
       cells.forEach((text, i) => {
         const td = row.createEl("td");
-        td.style.cssText = "padding:6px; font-size:12px; border-bottom:1px solid var(--background-modifier-border-hover);";
+        td.style.cssText = "padding:6px; font-size:12px; border-bottom:1px solid var(--background-modifier-border-hover); font-weight: normal;";
         
-        if (i === 1) { // Reason column gets the colored badge
+        if (i === 1) { // Reason column gets the lovely pastely badge
           const badge = td.createEl("span", { text });
           badge.style.cssText = `
             color: ${badgeColor}; 
-            background: color-mix(in srgb, ${badgeColor} 15%, transparent); 
-            padding: 3px 6px; 
+            background: ${badgeBg}; 
+            padding: 4px 8px; 
             border-radius: 4px; 
             font-size: 11px;
-            font-weight: 600;
+            font-weight: normal;
           `;
         } else if (i === 2 || i === 4) { // Numbers get monospace
           td.style.fontFamily = "var(--font-monospace)";
+          td.style.color = "var(--text-muted)";
           td.textContent = text;
         } else {
           td.textContent = text;
