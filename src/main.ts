@@ -144,7 +144,7 @@ class ContextDebugModal extends Modal {
     noteTable.style.cssText = "width:100%;border-collapse:collapse;margin-top:10px;";
     
     const hrow = noteTable.createEl("tr");
-    ["Note", "Source", "Is MoC", "Sent / Total", "P(v)"].forEach(h => {
+    ["Note", "Reason Included", "Is MoC", "Sent / Total", "P(v)"].forEach(h => {
       const th = hrow.createEl("th", { text: h });
       th.style.cssText = "text-align:left;padding:4px;border-bottom:1px solid var(--background-modifier-border);font-size:11px;color:var(--text-muted);";
     });
@@ -152,10 +152,16 @@ class ContextDebugModal extends Modal {
     for (const n of info.contextNotes) {
       const row = noteTable.createEl("tr");
       
+      let reasonText = "";
+      if (n.source === "topology-outgoing") reasonText = "Degree-1 Link (Outgoing)";
+      else if (n.source === "topology-incoming") reasonText = "Degree-1 Link (Incoming)";
+      else if (n.source === "semantic") reasonText = "Embedding (Vector Search)";
+      else reasonText = n.source;
+
       const isFull = n.charsTaken === n.totalChars;
       const cells = [
         n.basename,
-        n.source.replace("topology-", "graph: "),
+        reasonText,
         n.isMoC ? "Yes" : "No",
         `${n.charsTaken} / ${n.totalChars} ${isFull ? " (Full)" : " (Trunc)"}`,
         n.proximityScore ? n.proximityScore.toFixed(3) : "—"
