@@ -3,7 +3,7 @@
  *
  * Hybrid Context Engine:
  * Combines Topological Degree-1 Graph Traversal (weighted by cursor proximity)
- * with Local Vector Embeddings (via Smart Connections) to build the optimal prompt.
+ * with Local Vector Embeddings (via Direct Memory Scavenging) to build the optimal prompt.
  */
 
 import {
@@ -391,6 +391,41 @@ function splitSentences(text: string): string[] {
 }
 
 // ─────────────────────────────────────────────
+// Direct Vector Mathematics
+// ─────────────────────────────────────────────
+
+function getEmbeddingVector(itemObj: any): number[] | Float32Array | null {
+  if (!itemObj) return null;
+  // Rigorously check class getters and object properties
+  if (itemObj.vec && itemObj.vec.length > 0) return itemObj.vec;
+  if (itemObj.embedding && itemObj.embedding.length > 0) return itemObj.embedding;
+  if (itemObj.embeddings) {
+      const vals = Object.values(itemObj.embeddings);
+      if (vals.length > 0 && (vals[0] as any).length > 0) return vals[0] as any;
+  }
+  if (itemObj.data && itemObj.data.vec) return itemObj.data.vec;
+  if (itemObj.data && itemObj.data.embeddings) {
+      const vals = Object.values(itemObj.data.embeddings);
+      if (vals.length > 0 && (vals[0] as any).length > 0) return vals[0] as any;
+  }
+  return null;
+}
+
+function cosineSimilarity(vecA: number[] | Float32Array, vecB: number[] | Float32Array): number {
+  if (vecA.length !== vecB.length) return 0;
+  let dotProduct = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < vecA.length; i++) {
+      dotProduct += vecA[i] * vecB[i];
+      normA += vecA[i] * vecA[i];
+      normB += vecB[i] * vecB[i];
+  }
+  if (normA === 0 || normB === 0) return 0;
+  return dotProduct / (Math.sqrt(normA) * Math.sqrt(normB));
+}
+
+// ─────────────────────────────────────────────
 // Main Plugin
 // ─────────────────────────────────────────────
 
@@ -598,25 +633,93 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     };
   }
 
-  private async fetchSemanticNotes(content: string): Promise<TFile[]> {
-    if (!this.settings.enableSmartConnections) return [];
+  private async fetchSemanticNotes(startFile: TFile): Promise<TFile[]> {
+    if (!this.settings.enableSmartConnections) {
+      console.debug("[DeepSeek] Smart Connections disabled in settings.");
+      return [];
+    }
     try {
-      const sc = (this.app as any).plugins.plugins["smart-connections"];
-      if (!sc || !sc.api || typeof sc.api.search !== "function") return [];
+      const globalEnv = (window as any).smart_env;
       
-      const results = await sc.api.search(content);
-      // Map results to TFiles (Smart Connections typically returns object with path)
+      if (!globalEnv) {
+        console.error("[DeepSeek] window.smart_env is undefined.");
+        return [];
+      }
+
+      // Locate the inner memory dictionary
+      const sourcesObj = globalEnv.smart_sources?.items || globalEnv.items;
+      if (!sourcesObj) {
+        console.error("[DeepSeek] Could not locate the memory pool inside smart_env.", Object.keys(globalEnv));
+        return [];
+      }
+
+      // Normalize dictionary to array while PRESERVING prototype chain (do not spread instances)
+      const itemsList: any[] = [];
+      const entries = typeof sourcesObj.entries === 'function' ? sourcesObj.entries() : Object.entries(sourcesObj);
+      for (const [key, val] of entries) {
+          itemsList.push({ key, obj: val });
+      }
+
+      // 1. Locate the Root Vector (The file we are currently working on)
+      let rootVec = null;
+      for (const item of itemsList) {
+          const path = item.obj?.path || item.obj?.data?.path || item.key || "";
+          
+          // Match path robustly (handling cases where SC drops '.md' extensions)
+          const isMatch = path === startFile.path || 
+                          path === startFile.path.replace(/\.md$/, "") ||
+                          item.key === startFile.path ||
+                          item.key === startFile.path.replace(/\.md$/, "");
+
+          if (isMatch) {
+              rootVec = getEmbeddingVector(item.obj);
+              if (rootVec) break;
+          }
+      }
+
+      if (!rootVec) {
+          console.warn(`[DeepSeek] No cached embedding found for active file: ${startFile.path}. It might be too new. Falling back to topological context.`);
+          return [];
+      }
+
+      console.debug(`[DeepSeek] Running native dot-product similarity on ${itemsList.length} vault notes...`);
+
+      // 2. Compute Cosine Similarities in $O(N)$
+      const scoredItems = [];
+      for (const item of itemsList) {
+          const path = item.obj?.path || item.obj?.data?.path || item.key || "";
+          const isMatch = path === startFile.path || 
+                          path === startFile.path.replace(/\.md$/, "") ||
+                          item.key === startFile.path ||
+                          item.key === startFile.path.replace(/\.md$/, "");
+          
+          if (isMatch) continue; // Skip self
+
+          const vec = getEmbeddingVector(item.obj);
+          if (!vec) continue;
+
+          const sim = cosineSimilarity(rootVec, vec);
+          
+          // Normalize the output path back to full Obsidian .md format
+          const normalizedPath = path.endsWith('.md') ? path : `${path}.md`;
+          scoredItems.push({ path: normalizedPath, sim });
+      }
+
+      // 3. Extract Top K mathematically
+      scoredItems.sort((a, b) => b.sim - a.sim);
+      const queryLimit = this.settings.semanticTopNFull + this.settings.semanticTopNNamesOnly + 5;
+      const topPaths = scoredItems.slice(0, queryLimit).map(x => x.path);
+
       const files: TFile[] = [];
-      for (const res of results) {
-        if (res?.item?.path || res?.path) {
-          const path = res.item?.path || res.path;
-          const file = this.app.vault.getAbstractFileByPath(path);
-          if (file instanceof TFile && file.extension === "md") files.push(file);
-        }
+      for (const p of topPaths) {
+          const file = this.app.vault.getAbstractFileByPath(p);
+          if (file instanceof TFile && file.extension === "md") {
+              files.push(file);
+          }
       }
       return files;
     } catch (e) {
-      console.warn("[DeepSeek] Smart Connections API error:", e);
+      console.error("[DeepSeek] Native linear algebra execution error:", e);
       return [];
     }
   }
@@ -731,15 +834,14 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     // 3. Semantic Phase (S_k)
     let scStatus = "Disabled";
     if (this.settings.enableSmartConnections) {
-      scStatus = "Querying...";
-      const startContent = await this.app.vault.cachedRead(startFile);
-      const semanticFiles = await this.fetchSemanticNotes(startContent);
+      scStatus = "Native Math Success";
+      
+      // Pass startFile directly instead of fullText to leverage its cached vector
+      const semanticFiles = await this.fetchSemanticNotes(startFile);
       
       if (semanticFiles.length === 0) {
-        scStatus = "Unavailable/No Results";
-        this.setStatus("Smart Connections unavailable, using topology only", 5000);
+        scStatus = "No Cached Vector/Fallback";
       } else {
-        scStatus = "Success";
         let semFullCount = 0;
         let semNamesCount = 0;
 
