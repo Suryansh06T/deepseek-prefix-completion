@@ -49,8 +49,7 @@ interface DeepSeekSettings {
   mocLinkThreshold: number;
   enableSmartConnections: boolean;
   semanticTopNFull: number;
-  semanticTopNTruncated: number;
-  semanticTruncateChars: number;
+  semanticTopNNamesOnly: number;
 }
 
 const DEFAULT_SETTINGS: DeepSeekSettings = {
@@ -63,8 +62,7 @@ const DEFAULT_SETTINGS: DeepSeekSettings = {
   mocLinkThreshold: 30,
   enableSmartConnections: true,
   semanticTopNFull: 10,
-  semanticTopNTruncated: 5,
-  semanticTruncateChars: 1000,
+  semanticTopNNamesOnly: 10,
 };
 
 // ─────────────────────────────────────────────
@@ -160,7 +158,7 @@ class DiagnosticModal extends Modal {
 interface ContextNoteInfo {
   path: string;
   basename: string;
-  source: "topology-outgoing" | "topology-incoming" | "semantic";
+  source: "topology-degree-1" | "topology-degree-2" | "semantic";
   proximityScore?: number; // For outgoing links
   isMoC: boolean;
   charsTaken: number;
@@ -212,17 +210,17 @@ class ContextDebugModal extends Modal {
       const row = noteTable.createEl("tr");
       
       let reasonText = "";
-      if (n.source === "topology-outgoing") reasonText = "Degree-1 Link (Outgoing)";
-      else if (n.source === "topology-incoming") reasonText = "Degree-1 Link (Incoming)";
-      else if (n.source === "semantic") reasonText = "Embedding (Vector Search)";
+      if (n.source === "topology-degree-1") reasonText = "Degree-1 Link";
+      else if (n.source === "topology-degree-2") reasonText = "Degree-2 Link (Title Only)";
+      else if (n.source === "semantic") reasonText = n.charsTaken > 0 ? "Embedding (Full)" : "Embedding (Title Only)";
       else reasonText = n.source;
 
-      const isFull = n.charsTaken === n.totalChars;
+      const isFull = n.charsTaken === n.totalChars && n.totalChars > 0;
       const cells = [
         n.basename,
         reasonText,
         n.isMoC ? "Yes" : "No",
-        `${n.charsTaken} / ${n.totalChars} ${isFull ? " (Full)" : " (Trunc)"}`,
+        n.charsTaken > 0 || n.totalChars > 0 ? `${n.charsTaken} / ${n.totalChars} ${isFull ? " (Full)" : " (Trunc)"}` : "0 / 0 (Title)",
         n.proximityScore ? n.proximityScore.toFixed(3) : "—"
       ];
 
@@ -584,6 +582,8 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       ...o, proximityScore: 1 / (Math.abs(o.line - cursorLine) + 1)
     })).sort((a, b) => b.proximityScore - a.proximityScore);
 
+    const n2Paths = new Set<string>();
+
     for (const n of scoredOutgoing) {
       const cache = this.app.metadataCache.getFileCache(n.file);
       const isMoc = this.isMoC(n.file, cache);
@@ -593,15 +593,38 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       const snippet = isMoc ? fullText.slice(0, 300) : fullText;
       
       debugNotes.push({
-        path: n.file.path, basename: n.file.basename, source: "topology-outgoing",
+        path: n.file.path, basename: n.file.basename, source: "topology-degree-1",
         proximityScore: n.proximityScore, isMoC: isMoc,
         charsTaken: snippet.length, totalChars: fullText.length,
         snippet, truncated: isMoc
       });
       contextEntries.push({ title: n.file.basename, role: "primary-source", is_moc: isMoc, content: snippet });
+
+      // Gather N_2 candidates
+      for (const link of [...(cache?.links ?? []), ...(cache?.embeds ?? [])]) {
+         const dest = this.app.metadataCache.getFirstLinkpathDest(link.link, n.file.path);
+         if (dest && dest.extension === "md" && !includedPaths.has(dest.path)) {
+            n2Paths.add(dest.path);
+         }
+      }
     }
 
-    // 2. Semantic Phase (S_k)
+    // 2. Topology Phase (N_2) - Titles Only
+    for (const p of n2Paths) {
+       if (includedPaths.has(p)) continue;
+       const file = this.app.vault.getAbstractFileByPath(p);
+       if (file instanceof TFile && file.extension === "md") {
+          includedPaths.add(p);
+          debugNotes.push({
+            path: file.path, basename: file.basename, source: "topology-degree-2",
+            isMoC: false, charsTaken: 0, totalChars: 0,
+            snippet: "", truncated: true
+          });
+          contextEntries.push({ title: file.basename, role: "secondary-source-title", is_moc: false, content: "" });
+       }
+    }
+
+    // 3. Semantic Phase (S_k)
     let scStatus = "Disabled";
     if (this.settings.enableSmartConnections) {
       scStatus = "Querying...";
@@ -614,7 +637,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       } else {
         scStatus = "Success";
         let semFullCount = 0;
-        let semTruncCount = 0;
+        let semNamesCount = 0;
 
         for (const file of semanticFiles) {
           if (includedPaths.has(file.path)) continue;
@@ -622,29 +645,38 @@ export default class DeepSeekCompletionPlugin extends Plugin {
           const cache = this.app.metadataCache.getFileCache(file);
           if (this.isMoC(file, cache)) continue; // Strictly filter out MoCs from Semantic results
           
-          const fullText = await this.app.vault.cachedRead(file);
           includedPaths.add(file.path);
 
           let snippet = "";
+          let charsTaken = 0;
+          let totalChars = 0;
           let truncated = false;
           
           if (semFullCount < this.settings.semanticTopNFull) {
+            const fullText = await this.app.vault.cachedRead(file);
             snippet = fullText;
+            charsTaken = fullText.length;
+            totalChars = fullText.length;
             semFullCount++;
-          } else if (semTruncCount < this.settings.semanticTopNTruncated) {
-            snippet = fullText.slice(0, this.settings.semanticTruncateChars);
+          } else if (semNamesCount < this.settings.semanticTopNNamesOnly) {
+            snippet = ""; // Only passing the title via the JSON structure
             truncated = true;
-            semTruncCount++;
+            semNamesCount++;
           } else {
             break; // Capacity reached
           }
 
           debugNotes.push({
             path: file.path, basename: file.basename, source: "semantic",
-            isMoC: false, charsTaken: snippet.length, totalChars: fullText.length,
+            isMoC: false, charsTaken, totalChars,
             snippet, truncated
           });
-          contextEntries.push({ title: file.basename, role: "semantic-reinforcement", is_moc: false, content: snippet });
+          contextEntries.push({ 
+            title: file.basename, 
+            role: charsTaken > 0 ? "semantic-reinforcement" : "semantic-title-only", 
+            is_moc: false, 
+            content: snippet 
+          });
         }
       }
     }
@@ -718,8 +750,8 @@ class DeepSeekSettingTab extends PluginSettingTab {
       .addText(t => t.setValue(String(this.plugin.settings.semanticTopNFull)).onChange(async v => { this.plugin.settings.semanticTopNFull = Number(v); await this.plugin.saveSettings(); }));
 
     new Setting(containerEl)
-      .setName("Semantic Notes (Truncated Context)")
-      .setDesc("Number of subsequent semantic notes to include partially.")
-      .addText(t => t.setValue(String(this.plugin.settings.semanticTopNTruncated)).onChange(async v => { this.plugin.settings.semanticTopNTruncated = Number(v); await this.plugin.saveSettings(); }));
+      .setName("Semantic Notes (Names Only)")
+      .setDesc("Number of subsequent semantic notes to include by title only.")
+      .addText(t => t.setValue(String(this.plugin.settings.semanticTopNNamesOnly)).onChange(async v => { this.plugin.settings.semanticTopNNamesOnly = Number(v); await this.plugin.saveSettings(); }));
   }
 }
