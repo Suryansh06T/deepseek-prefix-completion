@@ -15,7 +15,6 @@ import {
   PluginSettingTab,
   Setting,
   TFile,
-  CachedMetadata,
 } from "obsidian";
 
 import {
@@ -391,12 +390,19 @@ function splitSentences(text: string): string[] {
 }
 
 // ─────────────────────────────────────────────
-// Direct Vector Mathematics
+// Direct Vector Mathematics (Smart Connections Bypass)
 // ─────────────────────────────────────────────
 
-function getEmbeddingVector(itemObj: any): number[] | Float32Array | null {
+/**
+ * Robustly extracts the Float32Array embedding vector from a Smart Connections memory object.
+ * * ARCHITECTURAL NOTE FOR DEBUGGING:
+ * The schema for `itemObj` varies wildly depending on the Smart Connections version 
+ * (v1 vs v2) and the specific module parsing it (SmartSource vs SmartBlock).
+ * Additionally, SC v2 utilizes class getters (e.g., `get vec()`) which vanish if the 
+ * object is ever destructured using the spread operator (`{ ...obj }`).
+ */
+function extractEmbeddingVector(itemObj: any): number[] | Float32Array | null {
   if (!itemObj) return null;
-  // Rigorously check class getters and object properties
   if (itemObj.vec && itemObj.vec.length > 0) return itemObj.vec;
   if (itemObj.embedding && itemObj.embedding.length > 0) return itemObj.embedding;
   if (itemObj.embeddings) {
@@ -411,7 +417,11 @@ function getEmbeddingVector(itemObj: any): number[] | Float32Array | null {
   return null;
 }
 
-function cosineSimilarity(vecA: number[] | Float32Array, vecB: number[] | Float32Array): number {
+/**
+ * Computes the cosine similarity between two high-dimensional vectors in O(N) time.
+ * Equation: cos(theta) = (A dot B) / (||A|| * ||B||)
+ */
+function computeCosineSimilarity(vecA: number[] | Float32Array, vecB: number[] | Float32Array): number {
   if (vecA.length !== vecB.length) return 0;
   let dotProduct = 0;
   let normA = 0;
@@ -607,7 +617,11 @@ export default class DeepSeekCompletionPlugin extends Plugin {
 
   // ── Context Builders ────────────────────────────────────────
 
-  private getNoteLinkMetadata(file: TFile): { in_links: string[], out_links: string[] } {
+  /**
+   * Extracts explicit directed edges (Incoming and Outgoing links) for a given node.
+   * Utilized to inject rich graph metadata into the prompt without blowing up the context window.
+   */
+  private extractTopologicalEdges(file: TFile): { in_links: string[], out_links: string[] } {
     const outLinks = new Set<string>();
     const inLinks = new Set<string>();
     
@@ -633,27 +647,37 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     };
   }
 
-  private async fetchSemanticNotes(startFile: TFile): Promise<TFile[]> {
-    if (!this.settings.enableSmartConnections) {
-      console.debug("[DeepSeek] Smart Connections disabled in settings.");
-      return [];
-    }
+  /**
+   * Scavenges the global Smart Connections memory pool to compute semantic similarities locally.
+   * * ARCHITECTURAL NOTE: 
+   * Smart Connections v2 dynamically obfuscates its API and strictly types its `search()` 
+   * method using `eval()`. Because of this, standard object passing from outside plugins 
+   * is mathematically rejected by the engine. 
+   * * To bypass this constraint entirely, this function directly maps the pre-computed 
+   * float32 embeddings from `window.smart_env` and performs the Cosine Similarity 
+   * calculations directly in TypeScript.
+   * * @param startFile The active Obsidian file to serve as the vector root
+   */
+  private async computeNativeSemanticSimilarity(startFile: TFile): Promise<TFile[]> {
+    if (!this.settings.enableSmartConnections) return [];
+    
     try {
       const globalEnv = (window as any).smart_env;
       
       if (!globalEnv) {
-        console.error("[DeepSeek] window.smart_env is undefined.");
+        console.error("[DeepSeek] window.smart_env is undefined. Smart Connections might not be enabled.");
         return [];
       }
 
-      // Locate the inner memory dictionary
+      // Locate the internal memory dictionary
       const sourcesObj = globalEnv.smart_sources?.items || globalEnv.items;
       if (!sourcesObj) {
         console.error("[DeepSeek] Could not locate the memory pool inside smart_env.", Object.keys(globalEnv));
         return [];
       }
 
-      // Normalize dictionary to array while PRESERVING prototype chain (do not spread instances)
+      // Normalize dictionary to array while PRESERVING prototype chain
+      // Critical: destructuring via spread operator `{...obj}` destroys class getters (get vec())
       const itemsList: any[] = [];
       const entries = typeof sourcesObj.entries === 'function' ? sourcesObj.entries() : Object.entries(sourcesObj);
       for (const [key, val] of entries) {
@@ -665,26 +689,26 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       for (const item of itemsList) {
           const path = item.obj?.path || item.obj?.data?.path || item.key || "";
           
-          // Match path robustly (handling cases where SC drops '.md' extensions)
+          // Match path robustly (handling cases where internal keys drop '.md' extensions)
           const isMatch = path === startFile.path || 
                           path === startFile.path.replace(/\.md$/, "") ||
                           item.key === startFile.path ||
                           item.key === startFile.path.replace(/\.md$/, "");
 
           if (isMatch) {
-              rootVec = getEmbeddingVector(item.obj);
+              rootVec = extractEmbeddingVector(item.obj);
               if (rootVec) break;
           }
       }
 
       if (!rootVec) {
-          console.warn(`[DeepSeek] No cached embedding found for active file: ${startFile.path}. It might be too new. Falling back to topological context.`);
+          console.warn(`[DeepSeek] No cached embedding found for active file: ${startFile.path}. It might be too new.`);
           return [];
       }
 
       console.debug(`[DeepSeek] Running native dot-product similarity on ${itemsList.length} vault notes...`);
 
-      // 2. Compute Cosine Similarities in $O(N)$
+      // 2. Compute Cosine Similarities in $O(N)$ Time
       const scoredItems = [];
       for (const item of itemsList) {
           const path = item.obj?.path || item.obj?.data?.path || item.key || "";
@@ -695,17 +719,17 @@ export default class DeepSeekCompletionPlugin extends Plugin {
           
           if (isMatch) continue; // Skip self
 
-          const vec = getEmbeddingVector(item.obj);
+          const vec = extractEmbeddingVector(item.obj);
           if (!vec) continue;
 
-          const sim = cosineSimilarity(rootVec, vec);
+          const sim = computeCosineSimilarity(rootVec, vec);
           
           // Normalize the output path back to full Obsidian .md format
           const normalizedPath = path.endsWith('.md') ? path : `${path}.md`;
           scoredItems.push({ path: normalizedPath, sim });
       }
 
-      // 3. Extract Top K mathematically
+      // 3. Extract Top K items
       scoredItems.sort((a, b) => b.sim - a.sim);
       const queryLimit = this.settings.semanticTopNFull + this.settings.semanticTopNNamesOnly + 5;
       const topPaths = scoredItems.slice(0, queryLimit).map(x => x.path);
@@ -741,7 +765,9 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     const n1Files: TFile[] = []; // To seed N2 discovery
     const resolvedLinks = this.app.metadataCache.resolvedLinks;
 
+    // ─────────────────────────────────────────────
     // 1. Topology Phase (N_1) - INCOMING (All)
+    // ─────────────────────────────────────────────
     const incomingN1: TFile[] = [];
     for (const [srcPath, targets] of Object.entries(resolvedLinks)) {
         if (targets[startFile.path]) {
@@ -766,7 +792,9 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       n1Files.push(n);
     }
 
+    // ─────────────────────────────────────────────
     // 1. Topology Phase (N_1) - OUTGOING (Proximity Sorted & Capped)
+    // ─────────────────────────────────────────────
     const startCache = this.app.metadataCache.getFileCache(startFile);
     const outgoingN1: { file: TFile, line: number }[] = [];
     for (const link of [...(startCache?.links ?? []), ...(startCache?.embeds ?? [])]) {
@@ -796,7 +824,9 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       n1Files.push(n.file);
     }
 
-    // 2. Topology Phase (N_2) - Metadata Only
+    // ─────────────────────────────────────────────
+    // 2. Topology Phase (N_2) - Graph Metadata Only
+    // ─────────────────────────────────────────────
     const n2Paths = new Set<string>();
     for (const n1 of n1Files) {
       // Outgoing from N1
@@ -820,7 +850,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
        const file = this.app.vault.getAbstractFileByPath(p);
        if (file instanceof TFile && file.extension === "md") {
           includedPaths.add(p);
-          const meta = this.getNoteLinkMetadata(file);
+          const meta = this.extractTopologicalEdges(file);
           debugNotes.push({
             path: file.path, basename: file.basename, source: "topology-degree-2",
             charsTaken: JSON.stringify({title: file.basename, ...meta}).length, // Measure pure metadata payload size
@@ -831,13 +861,14 @@ export default class DeepSeekCompletionPlugin extends Plugin {
        }
     }
 
+    // ─────────────────────────────────────────────
     // 3. Semantic Phase (S_k)
+    // ─────────────────────────────────────────────
     let scStatus = "Disabled";
     if (this.settings.enableSmartConnections) {
       scStatus = "Native Math Success";
       
-      // Pass startFile directly instead of fullText to leverage its cached vector
-      const semanticFiles = await this.fetchSemanticNotes(startFile);
+      const semanticFiles = await this.computeNativeSemanticSimilarity(startFile);
       
       if (semanticFiles.length === 0) {
         scStatus = "No Cached Vector/Fallback";
@@ -858,7 +889,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
           if (semFullCount < this.settings.semanticTopNFull) {
             const fullText = await this.app.vault.cachedRead(file);
             snippet = fullText.slice(0, this.settings.maxCharsPerFullNote);
-            const meta = this.getNoteLinkMetadata(file);
+            const meta = this.extractTopologicalEdges(file);
             
             charsTaken = snippet.length + JSON.stringify({title: file.basename, ...meta}).length;
             truncated = snippet.length < fullText.length;
@@ -884,7 +915,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       }
     }
 
-    // Clean up empty arrays to avoid polluting prompt
+    // Clean up empty arrays to avoid polluting the context prompt
     const cleanedContextData = Object.fromEntries(
       Object.entries(contextData).filter(([_, v]) => !Array.isArray(v) || v.length > 0)
     );
