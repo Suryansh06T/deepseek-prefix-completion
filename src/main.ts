@@ -72,25 +72,51 @@ const DEFAULT_SETTINGS: DeepSeekSettings = {
 // ─────────────────────────────────────────────
 
 class DiagnosticModal extends Modal {
-  private info: string;
-  constructor(app: App, info: string) {
+  private finishReason: string;
+  private rawText: string;
+
+  constructor(app: App, finishReason: string, rawText: string) {
     super(app);
-    this.info = info;
+    this.finishReason = finishReason;
+    this.rawText = rawText;
   }
+
   onOpen() {
     const { contentEl } = this;
     contentEl.createEl("h3", { text: "DeepSeek — API Diagnostic" });
+    
     contentEl.createEl("p", {
-      text: "The model returned an empty completion. Here is the raw API response:",
+      text: `The model returned an empty completion. Finish reason: "${this.finishReason}"`,
       cls: "setting-item-description",
     });
+
+    contentEl.createEl("h4", { text: "Raw API Response:" });
+
     const pre = contentEl.createEl("pre");
     pre.style.cssText =
       "background:var(--background-secondary);padding:12px;border-radius:6px;" +
-      "overflow:auto;max-height:400px;font-size:12px;white-space:pre-wrap;word-break:break-all;";
-    pre.textContent = this.info;
+      "overflow:auto;max-height:400px;font-size:12px;white-space:pre-wrap;word-break:break-word;";
+    
+    // Attempt to pretty-print the JSON for readability
+    let formattedResponse = this.rawText;
+    try {
+      formattedResponse = JSON.stringify(JSON.parse(this.rawText), null, 2);
+    } catch (e) {
+      // Keep as raw text if not valid JSON
+    }
+    pre.textContent = formattedResponse;
+
+    const hint = contentEl.createEl("div", { cls: "setting-item-description" });
+    hint.style.marginTop = "12px";
+    hint.innerHTML = 
+      `<strong>Common Causes:</strong><br>` +
+      `• <code>finish_reason: "stop"</code> — The model perceived the document as complete. Try placing the cursor inside an unfinished sentence rather than at a blank line.<br>` +
+      `• <code>finish_reason: "length"</code> — The context was too large or max tokens were hit immediately. Try reducing "Prefix tail chars" in settings.<br>` +
+      `• HTTP Errors — Double check your API key and network connection.`;
+
     new Setting(contentEl).addButton((b) => b.setButtonText("Close").onClick(() => this.close()));
   }
+
   onClose() { this.contentEl.empty(); }
 }
 
@@ -434,7 +460,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
 
       if (!result.content.trim()) {
         this.setStatus("empty response — see diagnostic", 6000);
-        new DiagnosticModal(this.app, `finish_reason: ${result.finishReason}\n${result.rawResponse}`).open();
+        new DiagnosticModal(this.app, result.finishReason, result.rawResponse).open();
         return;
       }
 
