@@ -83,19 +83,27 @@ class DiagnosticModal extends Modal {
 
   onOpen() {
     const { contentEl } = this;
-    contentEl.createEl("h3", { text: "DeepSeek — API Diagnostic" });
+    contentEl.empty();
     
-    contentEl.createEl("p", {
-      text: `The model returned an empty completion. Finish reason: "${this.finishReason}"`,
-      cls: "setting-item-description",
+    // Header
+    contentEl.createEl("h2", { 
+      text: "DeepSeek API Diagnostic", 
+      cls: "setting-item-name",
+      attr: { style: "color: var(--text-error); margin-bottom: 8px;" } 
     });
 
-    contentEl.createEl("h4", { text: "Raw API Response:" });
+    const subtitle = contentEl.createEl("p", { cls: "setting-item-description" });
+    subtitle.innerHTML = `The model returned an empty completion. Finish reason: <code style="color: var(--text-warning); font-weight: bold;">${this.finishReason}</code>`;
 
-    const pre = contentEl.createEl("pre");
+    // Code block for raw response
+    const codeBlockWrapper = contentEl.createEl("div");
+    codeBlockWrapper.style.cssText = "position: relative; margin: 16px 0;";
+    
+    const pre = codeBlockWrapper.createEl("pre");
     pre.style.cssText =
-      "background:var(--background-secondary);padding:12px;border-radius:6px;" +
-      "overflow:auto;max-height:400px;font-size:12px;white-space:pre-wrap;word-break:break-word;";
+      "background: var(--background-primary-alt); padding: 16px; border-radius: 8px;" +
+      "border: 1px solid var(--background-modifier-border); overflow: auto; max-height: 250px;" +
+      "font-family: var(--font-monospace); font-size: 12px; white-space: pre-wrap; word-break: break-all;";
     
     // Attempt to pretty-print the JSON for readability
     let formattedResponse = this.rawText;
@@ -106,15 +114,40 @@ class DiagnosticModal extends Modal {
     }
     pre.textContent = formattedResponse;
 
-    const hint = contentEl.createEl("div", { cls: "setting-item-description" });
-    hint.style.marginTop = "12px";
-    hint.innerHTML = 
-      `<strong>Common Causes:</strong><br>` +
-      `• <code>finish_reason: "stop"</code> — The model perceived the document as complete. Try placing the cursor inside an unfinished sentence rather than at a blank line.<br>` +
-      `• <code>finish_reason: "length"</code> — The context was too large or max tokens were hit immediately. Try reducing "Prefix tail chars" in settings.<br>` +
-      `• HTTP Errors — Double check your API key and network connection.`;
+    // Copy Button
+    const copyBtn = codeBlockWrapper.createEl("button", { text: "Copy JSON" });
+    copyBtn.style.cssText = "position: absolute; top: 8px; right: 8px; font-size: 11px; padding: 4px 8px; cursor: pointer;";
+    copyBtn.onclick = () => {
+      navigator.clipboard.writeText(formattedResponse);
+      copyBtn.textContent = "Copied!";
+      setTimeout(() => (copyBtn.textContent = "Copy JSON"), 2000);
+    };
 
-    new Setting(contentEl).addButton((b) => b.setButtonText("Close").onClick(() => this.close()));
+    // Obsidian-style Callout for Hints
+    const callout = contentEl.createEl("div", { cls: "callout" });
+    callout.setAttribute("data-callout", "info");
+    callout.style.marginTop = "16px";
+    
+    const calloutTitle = callout.createEl("div", { cls: "callout-title" });
+    calloutTitle.createEl("div", { cls: "callout-icon" }).innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-info"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>`;
+    calloutTitle.createEl("div", { cls: "callout-title-inner", text: "Common Troubleshooting" });
+    
+    const calloutContent = callout.createEl("div", { cls: "callout-content" });
+    const ul = calloutContent.createEl("ul", { cls: "setting-item-description" });
+    ul.style.margin = "0";
+    ul.style.paddingLeft = "20px";
+    
+    ul.createEl("li").innerHTML = `<code>finish_reason: "stop"</code> — Model perceived completion. Try placing the cursor <em>inside</em> an unfinished sentence rather than at a blank line.`;
+    ul.createEl("li").innerHTML = `<code>finish_reason: "length"</code> — Token limits hit immediately. Try reducing "Prefix tail chars" in settings.`;
+    ul.createEl("li").innerHTML = `<strong>HTTP Errors</strong> (4xx/5xx) — Double check your API key and network connection.`;
+
+    // Footer Actions
+    const actions = contentEl.createEl("div", { cls: "setting-item-control" });
+    actions.style.marginTop = "24px";
+    actions.style.justifyContent = "flex-end";
+    
+    const closeBtn = actions.createEl("button", { text: "Dismiss", cls: "mod-cta" });
+    closeBtn.onclick = () => this.close();
   }
 
   onClose() { this.contentEl.empty(); }
