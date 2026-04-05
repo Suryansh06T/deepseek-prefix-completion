@@ -164,7 +164,7 @@ class DiagnosticModal extends Modal {
 interface ContextNoteInfo {
   path: string;
   basename: string;
-  source: "topology-degree-1-incoming" | "topology-degree-1-outgoing" | "topology-degree-2" | "semantic";
+  source: string;
   proximityScore?: number;
   charsTaken: number;
   totalChars: number;
@@ -199,18 +199,15 @@ class ContextDebugModal extends Modal {
     header.style.fontWeight = "normal";
     
     const approxTokens = Math.round(info.payloadChars / 4);
-    const d1InCount = info.contextNotes.filter(n => n.source === "topology-degree-1-incoming").length;
-    const d1OutCount = info.contextNotes.filter(n => n.source === "topology-degree-1-outgoing").length;
-    const d2Count = info.contextNotes.filter(n => n.source === "topology-degree-2").length;
     const semCount = info.contextNotes.filter(n => n.source === "semantic").length;
 
     const infoGrid = contentEl.createEl("div");
     infoGrid.style.cssText = "display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 20px; font-size: 13px; font-weight: normal;";
     
     infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">File:</span> ${info.currentFile}`;
-    infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">Vector Math:</span> ${info.scStatus} <span style="color:var(--color-purple); font-family:var(--font-monospace)">(${info.workerTimeMs.toFixed(1)}ms)</span>`;
+    infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">API Status:</span> ${info.scStatus} <span style="color:var(--color-purple); font-family:var(--font-monospace)">(${info.workerTimeMs.toFixed(1)}ms)</span>`;
     infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">Payload Size:</span> ${info.payloadChars} chars <span style="color:var(--text-muted)">(~${approxTokens} tokens)</span>`;
-    infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">Graph Nodes:</span> ${d1InCount} in, ${d1OutCount} out, ${d2Count} meta, ${semCount} sem`;
+    infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">Semantic Matches:</span> ${semCount}`;
 
     if (info.contextNotes.length === 0) {
       contentEl.createEl("p", { text: "No context notes found.", cls: "setting-item-description" });
@@ -233,15 +230,12 @@ class ContextDebugModal extends Modal {
       let badgeColor = "";
       let badgeBg = "";
       
-      if (n.source === "topology-degree-1-incoming") { 
-        reasonText = "Degree-1 (Incoming)"; badgeColor = "#8ab4f8"; badgeBg = "rgba(138, 180, 248, 0.15)"; 
-      } else if (n.source === "topology-degree-1-outgoing") { 
-        reasonText = "Degree-1 (Outgoing)"; badgeColor = "#81c995"; badgeBg = "rgba(129, 201, 149, 0.15)"; 
-      } else if (n.source === "topology-degree-2") { 
-        reasonText = "Degree-2 (Meta)"; badgeColor = "#c58af9"; badgeBg = "rgba(197, 138, 249, 0.15)"; 
-      } else if (n.source === "semantic") { 
-        reasonText = n.truncated && n.snippet.length === 0 ? "Embedding (Title)" : "Embedding (Full)"; 
+      if (n.source === "semantic") { 
+        reasonText = n.truncated && n.snippet.length === 0 ? "Embedding (Title)" : "Embedding (Exact Chunk)"; 
         badgeColor = "#fca311"; badgeBg = "rgba(252, 163, 17, 0.15)"; 
+      } else {
+        reasonText = n.source;
+        badgeColor = "#8ab4f8"; badgeBg = "rgba(138, 180, 248, 0.15)"; 
       }
 
       const fractionText = `${n.charsTaken} / ${n.totalChars} ${n.truncated ? "(Trunc)" : "(Full)"}`;
@@ -456,6 +450,8 @@ export const VIEW_TYPE_SEMANTIC_SEARCH = "semantic-search-view";
 
 class SemanticSearchView extends ItemView {
   plugin: DeepSeekCompletionPlugin;
+  private retryInterval: ReturnType<typeof setInterval> | null = null;
+  private currentFile: TFile | null = null;
 
   constructor(leaf: WorkspaceLeaf, plugin: DeepSeekCompletionPlugin) {
     super(leaf);
@@ -468,29 +464,48 @@ class SemanticSearchView extends ItemView {
 
   async onOpen() {
     this.registerEvent(
-      this.app.workspace.on("file-open", (file) => this.updateView(file))
+      this.app.workspace.on("file-open", (file) => {
+        this.currentFile = file;
+        this.updateView();
+      })
     );
-    this.updateView(this.app.workspace.getActiveFile());
+    this.currentFile = this.app.workspace.getActiveFile();
+    this.updateView();
   }
 
-  async updateView(file: TFile | null) {
+  clearRetryLoop() {
+    if (this.retryInterval) {
+      clearInterval(this.retryInterval);
+      this.retryInterval = null;
+    }
+  }
+
+  async updateView() {
+    this.clearRetryLoop();
+    
     const container = this.containerEl.children[1] as HTMLElement;
     container.empty();
     container.createEl("h4", { text: "Semantic Connections", cls: "sc-header" });
 
-    if (!file || file.extension !== "md") {
+    if (!this.currentFile || this.currentFile.extension !== "md") {
       container.createEl("p", { text: "Open an atomic note to view neighbors.", cls: "sc-muted" });
       return;
     }
 
     const listContainer = container.createEl("div", { cls: "sc-list" });
     listContainer.createEl("div", { 
-        text: `Computing orthogonal projections for $v_{${file.basename}}$...`, 
+        text: `Computing orthogonal projections for $v_{${this.currentFile.basename}}$...`, 
         cls: "sc-muted sc-loading" 
     });
 
+    await this.fetchAndRender(listContainer);
+  }
+
+  async fetchAndRender(listContainer: HTMLElement) {
+    if (!this.currentFile) return;
+
     try {
-      const res = await fetch(`http://127.0.0.1:${this.plugin.settings.backendPort}/search?path=${encodeURIComponent(file.path)}&top_k=${this.plugin.settings.sidebarResultsLimit}`);
+      const res = await fetch(`http://127.0.0.1:${this.plugin.settings.backendPort}/search?path=${encodeURIComponent(this.currentFile.path)}&top_k=${this.plugin.settings.sidebarResultsLimit}`);
       if (!res.ok) throw new Error("Backend unavailable");
       
       const results: { path: string, score: number }[] = await res.json();
@@ -523,15 +538,41 @@ class SemanticSearchView extends ItemView {
         }
       }
     } catch (e) {
-      listContainer.empty();
-      listContainer.createEl("p", { 
-          text: `Error connecting to local vector engine. Is the systemd service running on port ${this.plugin.settings.backendPort}?`, 
-          cls: "sc-error" 
-      });
+      this.renderErrorState(listContainer);
     }
   }
 
-  async onClose() { }
+  renderErrorState(listContainer: HTMLElement) {
+    listContainer.empty();
+    
+    const errorBox = listContainer.createEl("div", { cls: "sc-error" });
+    errorBox.createEl("div", { text: `Cannot reach Python daemon on port ${this.plugin.settings.backendPort}.` });
+    
+    const retryBtn = errorBox.createEl("button", { text: "↻ Retry Now", cls: "mod-cta" });
+    retryBtn.style.marginTop = "8px";
+    retryBtn.onclick = () => {
+      listContainer.empty();
+      listContainer.createEl("div", { text: "Retrying connection...", cls: "sc-muted" });
+      this.fetchAndRender(listContainer);
+    };
+
+    // Auto-recovery polling: Check every 5 seconds
+    this.retryInterval = setInterval(async () => {
+      try {
+        const ping = await fetch(`http://127.0.0.1:${this.plugin.settings.backendPort}/search?path=${encodeURIComponent(this.currentFile!.path)}&top_k=1`);
+        if (ping.ok) {
+          this.clearRetryLoop();
+          this.updateView(); 
+        }
+      } catch (e) {
+        // Remain silent, keep polling
+      }
+    }, 5000);
+  }
+
+  async onClose() {
+    this.clearRetryLoop();
+  }
 }
 
 // ─────────────────────────────────────────────
@@ -696,7 +737,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       const body = strippedDoc.slice(0, strippedDoc.length - rawTail.length).slice(-this.settings.maxBodyChars) + trailingSpace;
 
       // ── Build Context ──
-      const { contextJson, debugNotes, scStatus, workerTimeMs } = await this.buildHybridContext(currentFile, cursor.line);
+      const { contextJson, debugNotes, scStatus, workerTimeMs } = await this.buildHybridContext(currentFile);
 
       this.lastContextDebug = {
         timestamp: new Date().toLocaleTimeString(),
@@ -770,269 +811,67 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     }
   }
 
-  private extractTopologicalEdges(file: TFile): { in_links: string[], out_links: string[] } {
-    const outLinks = new Set<string>();
-    const inLinks = new Set<string>();
-    
-    const cache = this.app.metadataCache.getFileCache(file);
-    const links = [
-        ...(cache?.links ?? []),
-        ...(cache?.embeds ?? []),
-        ...(cache?.frontmatterLinks ?? []) 
-    ];
-
-    for (const link of links) {
-        const linkPath = (link as any).link || (link as any).original;
-        const dest = this.app.metadataCache.getFirstLinkpathDest(linkPath, file.path);
-        if (dest) outLinks.add(dest.basename);
-    }
-
-    const resolved = this.app.metadataCache.resolvedLinks;
-    for (const [srcPath, targets] of Object.entries(resolved)) {
-        if (targets[file.path]) {
-            const srcFile = this.app.vault.getAbstractFileByPath(srcPath);
-            if (srcFile instanceof TFile) inLinks.add(srcFile.basename);
-        }
-    }
-
-    return {
-        in_links: Array.from(inLinks),
-        out_links: Array.from(outLinks)
-    };
-  }
-
-  public async computeNativeSemanticSimilarity(startFile: TFile): Promise<{ results: {file: TFile, score: number}[], timeMs: number }> {
-    if (!this.settings.enableSmartConnections) return { results: [], timeMs: 0 };
-    
-    const startTime = performance.now();
-    try {
-        const res = await fetch(`http://127.0.0.1:${this.settings.backendPort}/search?path=${encodeURIComponent(startFile.path)}&top_k=${this.settings.semanticTopNFull + this.settings.semanticTopNNamesOnly + 5}`);
-        
-        if (!res.ok) throw new Error(`Python backend error: ${res.status}`);
-        
-        const backendResults: {path: string, score: number}[] = await res.json();
-        const results: {file: TFile, score: number}[] = [];
-        
-        for (const r of backendResults) {
-            const file = this.app.vault.getAbstractFileByPath(r.path);
-            if (file instanceof TFile && file.extension === "md") {
-                results.push({ file, score: r.score });
-            }
-        }
-        
-        return { results, timeMs: performance.now() - startTime };
-    } catch (e) {
-        console.error("[DeepSeek] Python Backend fetch error:", e);
-        return { results: [], timeMs: 0 };
-    }
-  }
-
-  private async buildHybridContext(startFile: TFile, cursorLine: number) {
+  private async buildHybridContext(startFile: TFile) {
     const debugNotes: ContextNoteInfo[] = [];
-    const includedPaths = new Set<string>([startFile.path]);
-
-    const contextData = {
-      _meta: { 
-        current_note: startFile.basename,
-        instruction: "You are provided with a topological and semantic subgraph of the user's knowledge vault. Use this context to emulate their atomic note-taking style and link to existing concepts.",
-        schema_definitions: {
-          is_truncated: "If true, the note's content was mathematically truncated to fit the context window. Do not assume the text ends abruptly.",
-          content_status: "Explains if the text was completely omitted to save tokens, leaving only structural graph edges (in_links/out_links) for mapping awareness.",
-          semantic_network_titles: "A list of mathematically similar notes represented only by their titles for conceptual awareness."
-        }
-      },
-      degree_1_incoming_full: [] as { title: string; content: string; is_truncated: boolean }[],
-      degree_1_outgoing_full: [] as { title: string; content: string; is_truncated: boolean }[],
-      degree_2_network_metadata: [] as { title: string; content_status: string; in_links: string[]; out_links: string[] }[],
-      semantic_full_with_metadata: [] as { title: string; content: string; is_truncated: boolean; in_links: string[]; out_links: string[]; similarity: number }[],
-      semantic_network_titles: [] as string[],
-    };
-
-    const n1Files_Incoming: TFile[] = [];
-    const n1Files_Outgoing: TFile[] = []; 
-    const resolvedLinks = this.app.metadataCache.resolvedLinks;
-
-    // ─────────────────────────────────────────────
-    // 1. Topology Phase (N_1) - INCOMING (All)
-    // ─────────────────────────────────────────────
-    const incomingN1: TFile[] = [];
-    for (const [srcPath, targets] of Object.entries(resolvedLinks)) {
-        if (targets[startFile.path]) {
-            const f = this.app.vault.getAbstractFileByPath(srcPath);
-            if (f instanceof TFile && f.extension === "md" && !includedPaths.has(f.path)) {
-                incomingN1.push(f);
-                includedPaths.add(f.path);
-            }
-        }
-    }
-
-    for (const n of incomingN1) {
-      const fullText = await this.app.vault.cachedRead(n);
-      const snippet = fullText.slice(0, this.settings.maxCharsPerFullNote);
-      const isTruncated = snippet.length < fullText.length;
-      
-      debugNotes.push({
-        path: n.path, basename: n.basename, source: "topology-degree-1-incoming",
-        charsTaken: snippet.length + n.basename.length,
-        totalChars: n.stat.size,
-        snippet, truncated: isTruncated, edgeMetadataIncluded: false
-      });
-      contextData.degree_1_incoming_full.push({ title: n.basename, content: snippet, is_truncated: isTruncated });
-      n1Files_Incoming.push(n);
-    }
-
-    // ─────────────────────────────────────────────
-    // 1. Topology Phase (N_1) - OUTGOING (Proximity Sorted & Capped)
-    // ─────────────────────────────────────────────
-    const startCache = this.app.metadataCache.getFileCache(startFile);
-    const outgoingN1: { file: TFile, line: number }[] = [];
-    
-    for (const link of [...(startCache?.links ?? []), ...(startCache?.embeds ?? [])]) {
-      const dest = this.app.metadataCache.getFirstLinkpathDest(link.link, startFile.path);
-      if (dest && dest.extension === "md" && !includedPaths.has(dest.path)) {
-        outgoingN1.push({ file: dest, line: link.position.start.line });
-        includedPaths.add(dest.path);
-      }
-    }
-
-    for (const fLink of (startCache as any).frontmatterLinks ?? []) {
-      const dest = this.app.metadataCache.getFirstLinkpathDest(fLink.link, startFile.path);
-      if (dest && dest.extension === "md" && !includedPaths.has(dest.path)) {
-        outgoingN1.push({ file: dest, line: 0 }); 
-        includedPaths.add(dest.path);
-      }
-    }
-
-    const scoredOutgoing = outgoingN1
-      .map(o => ({ ...o, proximityScore: 1 / (Math.abs(o.line - cursorLine) + 1) }))
-      .sort((a, b) => b.proximityScore - a.proximityScore)
-      .slice(0, this.settings.maxOutgoingDegree1Notes);
-
-    for (const n of scoredOutgoing) {
-      const fullText = await this.app.vault.cachedRead(n.file);
-      const snippet = fullText.slice(0, this.settings.maxCharsPerFullNote);
-      const isTruncated = snippet.length < fullText.length;
-      
-      debugNotes.push({
-        path: n.file.path, basename: n.file.basename, source: "topology-degree-1-outgoing",
-        proximityScore: n.proximityScore, 
-        charsTaken: snippet.length + n.file.basename.length,
-        totalChars: n.file.stat.size,
-        snippet, truncated: isTruncated, edgeMetadataIncluded: false
-      });
-      contextData.degree_1_outgoing_full.push({ title: n.file.basename, content: snippet, is_truncated: isTruncated });
-      n1Files_Outgoing.push(n.file);
-    }
-
-    // ─────────────────────────────────────────────
-    // 2. Topology Phase (N_2) - Graph Metadata Only
-    // ─────────────────────────────────────────────
-    const n2Paths = new Set<string>();
-    const prioritizedN1Files = [...n1Files_Outgoing, ...n1Files_Incoming];
-
-    for (const n1 of prioritizedN1Files) {
-      const cache = this.app.metadataCache.getFileCache(n1);
-      const n1Links = [
-          ...(cache?.links ?? []),
-          ...(cache?.embeds ?? []),
-          ...(cache?.frontmatterLinks ?? [])
-      ];
-
-      for (const link of n1Links) {
-         const linkPath = (link as any).link || (link as any).original;
-         const dest = this.app.metadataCache.getFirstLinkpathDest(linkPath, n1.path);
-         if (dest && dest.extension === "md" && !includedPaths.has(dest.path)) n2Paths.add(dest.path);
-      }
-      for (const [srcPath, targets] of Object.entries(resolvedLinks)) {
-         if (targets[n1.path]) {
-            const srcFile = this.app.vault.getAbstractFileByPath(srcPath);
-            if (srcFile instanceof TFile && srcFile.extension === "md" && !includedPaths.has(srcPath)) n2Paths.add(srcPath);
-         }
-      }
-    }
-
-    const n2PathsArray = Array.from(n2Paths).slice(0, this.settings.maxDegree2Notes);
-    for (const p of n2PathsArray) {
-       if (includedPaths.has(p)) continue;
-       const file = this.app.vault.getAbstractFileByPath(p);
-       if (file instanceof TFile && file.extension === "md") {
-          includedPaths.add(p);
-          const meta = this.extractTopologicalEdges(file);
-          debugNotes.push({
-            path: file.path, basename: file.basename, source: "topology-degree-2",
-            charsTaken: JSON.stringify({title: file.basename, ...meta}).length,
-            totalChars: file.stat.size,
-            snippet: "", truncated: true, edgeMetadataIncluded: true
-          });
-          contextData.degree_2_network_metadata.push({ title: file.basename, content_status: "omitted (metadata only)", ...meta });
-       }
-    }
-
-    // ─────────────────────────────────────────────
-    // 3. Semantic Phase (S_k)
-    // ─────────────────────────────────────────────
     let scStatus = "Disabled";
     let workerTimeMs = 0;
-    
+
+    // 1. Fetch Exact Semantic Chunks from Python
+    let semanticResults: {path: string, score: number, content: string}[] = [];
     if (this.settings.enableSmartConnections) {
-      scStatus = "Async Math Success";
-      
-      const semanticResult = await this.computeNativeSemanticSimilarity(startFile);
-      const semanticFiles = semanticResult.results;
-      workerTimeMs = semanticResult.timeMs;
-      
-      if (semanticFiles.length === 0) {
-        scStatus = "No Cached Vector/Fallback";
-      } else {
-        let semFullCount = 0;
-        let semNamesCount = 0;
-
-        for (const {file, score} of semanticFiles) {
-          if (includedPaths.has(file.path)) continue;
-          includedPaths.add(file.path);
-
-          let snippet = "";
-          let charsTaken = 0;
-          let totalChars = file.stat.size;
-          let truncated = false;
-          let edgeMetadataIncluded = false;
-          
-          if (semFullCount < this.settings.semanticTopNFull) {
-            const fullText = await this.app.vault.cachedRead(file);
-            snippet = fullText.slice(0, this.settings.maxCharsPerFullNote);
-            const meta = this.extractTopologicalEdges(file);
-            
-            charsTaken = snippet.length + JSON.stringify({title: file.basename, ...meta}).length;
-            truncated = snippet.length < fullText.length;
-            edgeMetadataIncluded = true;
-            semFullCount++;
-            
-            contextData.semantic_full_with_metadata.push({ title: file.basename, content: snippet, is_truncated: truncated, similarity: score, ...meta });
-          } else if (semNamesCount < this.settings.semanticTopNNamesOnly) {
-            truncated = true;
-            charsTaken = file.basename.length;
-            semNamesCount++;
-            
-            contextData.semantic_network_titles.push(file.basename);
-          } else {
-            break; 
-          }
-
-          debugNotes.push({
-            path: file.path, basename: file.basename, source: "semantic",
-            proximityScore: score,
-            charsTaken, totalChars, snippet, truncated, edgeMetadataIncluded
-          });
+      const startTime = performance.now();
+      try {
+        const res = await fetch(`http://127.0.0.1:${this.settings.backendPort}/search?path=${encodeURIComponent(startFile.path)}&top_k=${this.settings.semanticTopNFull}`);
+        if (res.ok) {
+          semanticResults = await res.json();
+          scStatus = "FastAPI Success";
+        } else {
+          scStatus = "FastAPI Error";
         }
+      } catch(e) {
+        scStatus = "FastAPI Offline";
       }
+      workerTimeMs = performance.now() - startTime;
     }
 
-    const cleanedContextData = Object.fromEntries(
-      Object.entries(contextData).filter(([_, v]) => !Array.isArray(v) || v.length > 0)
-    );
+    // 2. Fetch Topological Graph from Python
+    let graphTopology = { in_links: [], out_links: [] };
+    try {
+      const res = await fetch(`http://127.0.0.1:${this.settings.backendPort}/graph/neighbors?path=${encodeURIComponent(startFile.path)}`);
+      if (res.ok) graphTopology = await res.json();
+    } catch(e) {
+      // Offline fallback already handled by semantic phase status
+    }
+
+    // 3. Assemble Prioritized Context Payload
+    const contextData = {
+      _meta: {
+        current_note: startFile.basename,
+        instruction: "Use the semantic_bridges to understand the latent conceptual context, and respect the explicit_graph_topology to weave in exact citations. Prioritize semantic concepts for narrative flow.",
+      },
+      explicit_graph_topology: graphTopology,
+      semantic_bridges: [] as any[]
+    };
+
+    // 4. Populate with exact mathematical matches
+    for (const r of semanticResults) {
+      const basename = r.path.split('/').pop()?.replace('.md', '') || r.path;
+      
+      contextData.semantic_bridges.push({
+        title: basename,
+        similarity_score: r.score,
+        exact_chunk: r.content
+      });
+
+      debugNotes.push({
+        path: r.path, basename: basename, source: "semantic",
+        proximityScore: r.score, charsTaken: r.content.length, totalChars: r.content.length,
+        snippet: r.content, truncated: true, edgeMetadataIncluded: false
+      });
+    }
 
     return {
-      contextJson: JSON.stringify(cleanedContextData, null, 2),
+      contextJson: JSON.stringify(contextData, null, 2),
       debugNotes, scStatus, workerTimeMs
     };
   }
@@ -1070,6 +909,10 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       .sc-item-title { font-weight: 500; font-size: 14px; color: var(--text-normal); }
       .sc-item-score { font-size: 11px; color: var(--text-muted); font-family: var(--font-monospace); }
       .sc-item-path { font-size: 11px; color: var(--text-faint); margin-top: 4px; font-family: var(--font-monospace); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      
+      /* Sidebar Loading State */
+      .sc-loading { animation: sc-pulse 2s infinite; }
+      @keyframes sc-pulse { 0% { opacity: 0.5; } 50% { opacity: 1; } 100% { opacity: 0.5; } }
     `;
     document.head.appendChild(style);
   }
