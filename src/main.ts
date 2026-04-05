@@ -1,4 +1,4 @@
-/*/**
+/**
  * DeepSeek Prefix Completion Plugin for Obsidian
  *
  * Hybrid Context Engine:
@@ -720,8 +720,15 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     const inLinks = new Set<string>();
     
     const cache = this.app.metadataCache.getFileCache(file);
-    for (const link of [...(cache?.links ?? []), ...(cache?.embeds ?? [])]) {
-        const dest = this.app.metadataCache.getFirstLinkpathDest(link.link, file.path);
+    const links = [
+        ...(cache?.links ?? []),
+        ...(cache?.embeds ?? []),
+        ...(cache?.frontmatterLinks ?? []) // Bugfix: Support YAML wikilinks
+    ];
+
+    for (const link of links) {
+        const linkPath = (link as any).link || (link as any).original;
+        const dest = this.app.metadataCache.getFirstLinkpathDest(linkPath, file.path);
         if (dest) outLinks.add(dest.basename);
     }
 
@@ -884,10 +891,21 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     // ─────────────────────────────────────────────
     const startCache = this.app.metadataCache.getFileCache(startFile);
     const outgoingN1: { file: TFile, line: number }[] = [];
+    
+    // Process standard links and embeds
     for (const link of [...(startCache?.links ?? []), ...(startCache?.embeds ?? [])]) {
       const dest = this.app.metadataCache.getFirstLinkpathDest(link.link, startFile.path);
       if (dest && dest.extension === "md" && !includedPaths.has(dest.path)) {
         outgoingN1.push({ file: dest, line: link.position.start.line });
+        includedPaths.add(dest.path);
+      }
+    }
+
+    // Bugfix: Support YAML frontmatter links (Assume line 0 proximity)
+    for (const fLink of (startCache as any).frontmatterLinks ?? []) {
+      const dest = this.app.metadataCache.getFirstLinkpathDest(fLink.link, startFile.path);
+      if (dest && dest.extension === "md" && !includedPaths.has(dest.path)) {
+        outgoingN1.push({ file: dest, line: 0 }); 
         includedPaths.add(dest.path);
       }
     }
@@ -917,16 +935,19 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     // 2. Topology Phase (N_2) - Graph Metadata Only
     // ─────────────────────────────────────────────
     const n2Paths = new Set<string>();
-    
-    // Feature Request: Prioritize outgoing link's degree 2 links.
-    // Iterating over n1Files_Outgoing first guarantees they enter the Set earlier,
-    // thereby being preserved by the slice restriction down below.
     const prioritizedN1Files = [...n1Files_Outgoing, ...n1Files_Incoming];
 
     for (const n1 of prioritizedN1Files) {
       const cache = this.app.metadataCache.getFileCache(n1);
-      for (const link of [...(cache?.links ?? []), ...(cache?.embeds ?? [])]) {
-         const dest = this.app.metadataCache.getFirstLinkpathDest(link.link, n1.path);
+      const n1Links = [
+          ...(cache?.links ?? []),
+          ...(cache?.embeds ?? []),
+          ...(cache?.frontmatterLinks ?? []) // Bugfix: Support YAML in Degree-2
+      ];
+
+      for (const link of n1Links) {
+         const linkPath = (link as any).link || (link as any).original;
+         const dest = this.app.metadataCache.getFirstLinkpathDest(linkPath, n1.path);
          if (dest && dest.extension === "md" && !includedPaths.has(dest.path)) n2Paths.add(dest.path);
       }
       for (const [srcPath, targets] of Object.entries(resolvedLinks)) {
