@@ -43,6 +43,7 @@ interface DeepSeekSettings {
   prefixTailChars: number; 
   maxBodyChars: number; 
   temperature: number; 
+  systemPrompt: string;
   
   // Hybrid Context Settings 
   enableSmartConnections: boolean; 
@@ -66,6 +67,7 @@ const DEFAULT_SETTINGS: DeepSeekSettings = {
   prefixTailChars: 400, 
   maxBodyChars: 3000, 
   temperature: 0.7, 
+  systemPrompt: "You are an expert writing assistant in Obsidian. Continue the note exactly from the end. NEVER repeat existing text. Use the provided JSON knowledge graph to weave in concepts and [[wikilinks]] seamlessly. Match the academic, rigorous style. Always use `$$` for block equations and `$` for inline math.",
   
   enableSmartConnections: true, 
   semanticTopNFull: 5, 
@@ -83,7 +85,6 @@ const DEFAULT_SETTINGS: DeepSeekSettings = {
 // ───────────────────────────────────────────── 
 // Diagnostic Modal 
 // ───────────────────────────────────────────── 
-// (Kept identical to your original for debugging)
 class DiagnosticModal extends Modal { 
   private finishReason: string; 
   private rawText: string; 
@@ -262,6 +263,10 @@ function buildKeymap(plugin: DeepSeekCompletionPlugin): Extension {
         }, 
       }, 
       { key: "Escape", run(view: EditorView): boolean { 
+          if (plugin.busy) { 
+             plugin.abortStream(); 
+             return true; 
+          }
           let ghost: GhostPayload | null = null; 
           try { ghost = view.state.field(ghostStateField); } catch { return false; } 
           if (!ghost) return false; 
@@ -282,6 +287,7 @@ export const VIEW_TYPE_SEMANTIC_SEARCH = "semantic-search-view";
 class SemanticSearchView extends ItemView {
   plugin: DeepSeekCompletionPlugin;
   private retryInterval: ReturnType<typeof setInterval> | null = null;
+  private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private currentFile: TFile | null = null;
 
   constructor(leaf: WorkspaceLeaf, plugin: DeepSeekCompletionPlugin) {
@@ -296,7 +302,8 @@ class SemanticSearchView extends ItemView {
   async onOpen() {
     this.registerEvent(this.app.workspace.on("file-open", (file) => {
         this.currentFile = file;
-        this.updateView();
+        if (this.debounceTimer) clearTimeout(this.debounceTimer);
+        this.debounceTimer = setTimeout(() => this.updateView(), 400); // 400ms debounce saves GPU/Network calls
     }));
     this.currentFile = this.app.workspace.getActiveFile();
     this.updateView();
@@ -359,7 +366,10 @@ class SemanticSearchView extends ItemView {
       } catch (e) {}
     }, 5000);
   }
-  async onClose() { this.clearRetryLoop(); }
+  async onClose() { 
+    this.clearRetryLoop(); 
+    if (this.debounceTimer) clearTimeout(this.debounceTimer);
+  }
 }
 
 // ───────────────────────────────────────────── 
@@ -373,6 +383,7 @@ async function callDeepSeekPrefixCompletionStream(
   messages: DeepSeekMessage[],  
   maxTokens: number,  
   temperature: number, 
+  signal: AbortSignal,
   onChunk: (text: string) => void 
 ) { 
   const payload = {  
@@ -388,6 +399,7 @@ async function callDeepSeekPrefixCompletionStream(
     method: "POST", 
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` }, 
     body: JSON.stringify(payload), 
+    signal, // AbortController Signal
   }); 
 
   if (!res.ok) throw new Error(`DeepSeek API ${res.status}: ${await res.text()}`); 
@@ -442,10 +454,11 @@ export default class DeepSeekCompletionPlugin extends Plugin {
   settings!: DeepSeekSettings; 
   private sentences: string[]  = []; 
   private sentenceIdx            = 0; 
-  private busy                   = false; 
+  busy                           = false; 
   private lastContextDebug: ContextDebugInfo | null = null; 
   private statusBarEl!: HTMLElement; 
   private statusClearTimer: ReturnType<typeof setTimeout> | null = null; 
+  private abortController: AbortController | null = null;
 
   async onload() { 
     await this.loadSettings(); 
@@ -496,6 +509,15 @@ export default class DeepSeekCompletionPlugin extends Plugin {
   } 
   clearStatus(): void { this.setStatus(""); } 
 
+  abortStream(): void {
+    if (this.abortController) {
+      this.abortController.abort();
+      this.abortController = null;
+      this.busy = false;
+      this.setStatus("Stream aborted.", 3000);
+    }
+  }
+
   acceptNextSentence(view: EditorView): void { 
     if (this.busy) { this.setStatus("Model is streaming...", 2000); return; } 
     if (this.sentenceIdx >= this.sentences.length) { this.clearGhost(view); return; } 
@@ -536,6 +558,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
 
     this.clearGhost(cmView); 
     this.busy = true; 
+    this.abortController = new AbortController();
     this.setStatus("gathering hybrid context…"); 
 
     try { 
@@ -565,6 +588,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
 
       const result = await callDeepSeekPrefixCompletionStream( 
         this.settings.apiKey, messages, this.settings.maxTokens, this.settings.temperature, 
+        this.abortController.signal,
         (liveText: string) => { 
           let cleanText = liveText.replace(/\\\\/g, "\\"); 
           if (tail && cleanText.startsWith(tail)) { 
@@ -603,8 +627,15 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       this.setStatus(`${this.sentences.length} sentences ready — Tab / Esc`); 
 
     } catch (err: any) { 
-      this.setStatus(`error: ${err.message}`, 8000); console.error("[DeepSeek]", err); 
-    } finally { this.busy = false; } 
+      if (err.name === "AbortError") {
+        console.log("[DeepSeek] Stream aborted by user.");
+      } else {
+        this.setStatus(`error: ${err.message}`, 8000); console.error("[DeepSeek]", err); 
+      }
+    } finally { 
+      this.busy = false; 
+      this.abortController = null;
+    } 
   } 
 
   // ── Context Builders ──────────────────────────────────────── 
@@ -808,7 +839,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
                 }
             }
         } else { scStatus = "FastAPI Error"; }
-      } catch (e) { scStatus = "FastAPI Offline"; }
+      } catch (e) { scStatus = "FastAPI Offline"; } // Graceful Degradation applied seamlessly. 
       workerTimeMs = performance.now() - startTime;
     } 
 
@@ -817,7 +848,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
   } 
 
   private buildPrompt(body: string, tail: string, contextJson: string, currentFileTitle: string): DeepSeekMessage[] { 
-    const sys = "You are an expert writing assistant in Obsidian. Continue the note exactly from the end. NEVER repeat existing text. Use the provided JSON knowledge graph to weave in concepts and [[wikilinks]] seamlessly. Match the academic, rigorous style."; 
+    const sys = this.settings.systemPrompt;
     let user = `[Current Note: ${currentFileTitle}]\n\n`; 
     if (contextJson.length > 20) user += `<vault_context>\n${contextJson}\n</vault_context>\n\n`; 
     if (body) user += `<document_body>\n${body}\n</document_body>\n\n`; 
@@ -873,6 +904,20 @@ class DeepSeekSettingTab extends PluginSettingTab {
     new Setting(containerEl).setName("DeepSeek API key").addText(t => t.setValue(this.plugin.settings.apiKey).onChange(async v => { this.plugin.settings.apiKey = v; await this.plugin.saveSettings(); })); 
     new Setting(containerEl).setName("Max Tokens").addText(t => t.setValue(String(this.plugin.settings.maxTokens)).onChange(async v => { this.plugin.settings.maxTokens = Number(v); await this.plugin.saveSettings(); })); 
     
+    containerEl.createEl("h3", { text: "System Prompt Definition" });
+    
+    new Setting(containerEl)
+      .setName("System Prompt")
+      .setDesc("Instructions for the DeepSeek model. Use this to enforce strict LaTeX formatting.")
+      .addTextArea(t => {
+        t.inputEl.rows = 4;
+        t.inputEl.cols = 50;
+        t.setValue(this.plugin.settings.systemPrompt).onChange(async v => {
+          this.plugin.settings.systemPrompt = v;
+          await this.plugin.saveSettings();
+        });
+      });
+
     containerEl.createEl("h3", { text: "Hybrid Context Settings" }); 
 
     new Setting(containerEl) 
