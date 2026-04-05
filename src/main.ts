@@ -55,6 +55,11 @@ interface DeepSeekSettings {
   maxOutgoingDegree1Notes: number;
   maxDegree2Notes: number;
   maxCharsPerFullNote: number;
+
+  // UI & Network Customization
+  sidebarResultsLimit: number;
+  showSimilarityScore: boolean;
+  backendPort: number;
 }
 
 const DEFAULT_SETTINGS: DeepSeekSettings = {
@@ -71,12 +76,15 @@ const DEFAULT_SETTINGS: DeepSeekSettings = {
   maxOutgoingDegree1Notes: 30,
   maxDegree2Notes: 40,
   maxCharsPerFullNote: 3000,
+
+  sidebarResultsLimit: 15,
+  showSimilarityScore: true,
+  backendPort: 8000,
 };
 
 // ─────────────────────────────────────────────
 // Diagnostic & Context Modals
 // ─────────────────────────────────────────────
-// (Keeping your excellent debug modals intact)
 
 class DiagnosticModal extends Modal {
   private finishReason: string;
@@ -186,9 +194,78 @@ class ContextDebugModal extends Modal {
   onOpen() {
     const { contentEl, info } = this;
     contentEl.empty();
-    // (Omitted rendering for brevity, keeping your original code structurally identical)
-    contentEl.createEl("h3", { text: "DeepSeek — Hybrid Context Debug" });
-    contentEl.createEl("p", { text: "Context metrics successfully captured." });
+    
+    const header = contentEl.createEl("h3", { text: "DeepSeek — Hybrid Context Debug" });
+    header.style.fontWeight = "normal";
+    
+    const approxTokens = Math.round(info.payloadChars / 4);
+    const d1InCount = info.contextNotes.filter(n => n.source === "topology-degree-1-incoming").length;
+    const d1OutCount = info.contextNotes.filter(n => n.source === "topology-degree-1-outgoing").length;
+    const d2Count = info.contextNotes.filter(n => n.source === "topology-degree-2").length;
+    const semCount = info.contextNotes.filter(n => n.source === "semantic").length;
+
+    const infoGrid = contentEl.createEl("div");
+    infoGrid.style.cssText = "display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 20px; font-size: 13px; font-weight: normal;";
+    
+    infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">File:</span> ${info.currentFile}`;
+    infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">Vector Math:</span> ${info.scStatus} <span style="color:var(--color-purple); font-family:var(--font-monospace)">(${info.workerTimeMs.toFixed(1)}ms)</span>`;
+    infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">Payload Size:</span> ${info.payloadChars} chars <span style="color:var(--text-muted)">(~${approxTokens} tokens)</span>`;
+    infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">Graph Nodes:</span> ${d1InCount} in, ${d1OutCount} out, ${d2Count} meta, ${semCount} sem`;
+
+    if (info.contextNotes.length === 0) {
+      contentEl.createEl("p", { text: "No context notes found.", cls: "setting-item-description" });
+      return;
+    }
+
+    const noteTable = contentEl.createEl("table");
+    noteTable.style.cssText = "width:100%; border-collapse:collapse; margin-top:10px;";
+    
+    const hrow = noteTable.createEl("tr");
+    ["Note", "Reason Included", "Footprint / File Size", "Edges", "P(v)"].forEach(h => {
+      const th = hrow.createEl("th", { text: h });
+      th.style.cssText = "text-align:left; padding:8px 6px; border-bottom:1px solid var(--background-modifier-border); font-size:11px; color:var(--text-muted); font-weight:normal;";
+    });
+
+    for (const n of info.contextNotes) {
+      const row = noteTable.createEl("tr");
+      
+      let reasonText = "";
+      let badgeColor = "";
+      let badgeBg = "";
+      
+      if (n.source === "topology-degree-1-incoming") { 
+        reasonText = "Degree-1 (Incoming)"; badgeColor = "#8ab4f8"; badgeBg = "rgba(138, 180, 248, 0.15)"; 
+      } else if (n.source === "topology-degree-1-outgoing") { 
+        reasonText = "Degree-1 (Outgoing)"; badgeColor = "#81c995"; badgeBg = "rgba(129, 201, 149, 0.15)"; 
+      } else if (n.source === "topology-degree-2") { 
+        reasonText = "Degree-2 (Meta)"; badgeColor = "#c58af9"; badgeBg = "rgba(197, 138, 249, 0.15)"; 
+      } else if (n.source === "semantic") { 
+        reasonText = n.truncated && n.snippet.length === 0 ? "Embedding (Title)" : "Embedding (Full)"; 
+        badgeColor = "#fca311"; badgeBg = "rgba(252, 163, 17, 0.15)"; 
+      }
+
+      const fractionText = `${n.charsTaken} / ${n.totalChars} ${n.truncated ? "(Trunc)" : "(Full)"}`;
+      const cells = [
+        n.basename, reasonText, fractionText,
+        n.edgeMetadataIncluded ? "Yes" : "No",
+        n.proximityScore ? n.proximityScore.toFixed(3) : "—"
+      ];
+
+      cells.forEach((text, i) => {
+        const td = row.createEl("td");
+        td.style.cssText = "padding:6px; font-size:12px; border-bottom:1px solid var(--background-modifier-border-hover); font-weight: normal;";
+        
+        if (i === 1) { 
+          const badge = td.createEl("span", { text });
+          badge.style.cssText = `color: ${badgeColor}; background: ${badgeBg}; padding: 4px 8px; border-radius: 4px; font-size: 11px; font-weight: normal;`;
+        } else if (i === 2 || i === 4) { 
+          td.style.fontFamily = "var(--font-monospace)"; td.style.color = "var(--text-muted)"; td.textContent = text;
+        } else {
+          td.textContent = text;
+        }
+      });
+    }
+    contentEl.appendChild(noteTable);
   }
   onClose() { this.contentEl.empty(); }
 }
@@ -269,6 +346,109 @@ function buildKeymap(plugin: DeepSeekCompletionPlugin): Extension {
 }
 
 // ─────────────────────────────────────────────
+// DeepSeek API (SSE Streaming Engine)
+// ─────────────────────────────────────────────
+
+interface DeepSeekMessage { role: "user" | "assistant" | "system"; content: string; prefix?: boolean; }
+
+async function callDeepSeekPrefixCompletionStream(
+  apiKey: string, 
+  messages: DeepSeekMessage[], 
+  maxTokens: number, 
+  temperature: number,
+  onChunk: (text: string) => void
+) {
+  const payload = { 
+    model: "deepseek-chat", 
+    messages, 
+    max_tokens: maxTokens, 
+    temperature,
+    stream: true,
+    stream_options: { include_usage: true } 
+  };
+
+  const res = await fetch("https://api.deepseek.com/beta/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
+    body: JSON.stringify(payload),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`DeepSeek API ${res.status}: ${errText}`);
+  }
+
+  const reader = res.body?.getReader();
+  const decoder = new TextDecoder("utf-8");
+  
+  if (!reader) throw new Error("No readable stream available.");
+
+  let fullContent = "";
+  let buffer = "";
+  let finishReason = "unknown";
+  let promptTokens = 0;
+  let completionTokens = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() || ""; 
+
+    for (const line of lines) {
+      if (line.trim().startsWith("data: ")) {
+        const dataStr = line.trim().slice(6);
+        if (dataStr === "[DONE]") continue;
+        
+        try {
+          const parsed = JSON.parse(dataStr);
+          
+          if (parsed.choices && parsed.choices[0]) {
+            const delta = parsed.choices[0].delta?.content || "";
+            if (delta) {
+              fullContent += delta;
+              onChunk(fullContent);
+            }
+            if (parsed.choices[0].finish_reason) {
+              finishReason = parsed.choices[0].finish_reason;
+            }
+          }
+          
+          if (parsed.usage) {
+            promptTokens = parsed.usage.prompt_tokens;
+            completionTokens = parsed.usage.completion_tokens;
+          }
+        } catch (e) {
+          // Ignore partial JSON
+        }
+      }
+    }
+  }
+
+  return {
+    content: fullContent,
+    finishReason: finishReason,
+    rawResponse: `[Streamed Response] Tokens: ${promptTokens} Prompt / ${completionTokens} Completion`,
+    promptTokens,
+    completionTokens,
+  };
+}
+
+function splitSentences(text: string): string[] {
+  const results: string[] = [];
+  const re = /[^.!?…\n]*(?:[.!?…]+|\n)[ \t]*/g;
+  let last = 0;
+  for (const m of text.matchAll(re)) {
+    results.push(m[0]);
+    last = (m.index ?? 0) + m[0].length;
+  }
+  if (last < text.length) results.push(text.slice(last));
+  return results.filter((s) => s.length > 0);
+}
+
+// ─────────────────────────────────────────────
 // Passive UI: Semantic Sidebar View
 // ─────────────────────────────────────────────
 
@@ -287,11 +467,9 @@ class SemanticSearchView extends ItemView {
   getIcon() { return "git-merge"; }
 
   async onOpen() {
-    // Listen for file changes in the workspace
     this.registerEvent(
       this.app.workspace.on("file-open", (file) => this.updateView(file))
     );
-    // Initial population based on the currently active file
     this.updateView(this.app.workspace.getActiveFile());
   }
 
@@ -306,36 +484,39 @@ class SemanticSearchView extends ItemView {
     }
 
     const listContainer = container.createEl("div", { cls: "sc-list" });
-    // Mathematical flair for the loading state
     listContainer.createEl("div", { 
         text: `Computing orthogonal projections for $v_{${file.basename}}$...`, 
         cls: "sc-muted sc-loading" 
     });
 
     try {
-      const res = await fetch(`http://127.0.0.1:8000/search?path=${encodeURIComponent(file.path)}&top_k=15`);
+      const res = await fetch(`http://127.0.0.1:${this.plugin.settings.backendPort}/search?path=${encodeURIComponent(file.path)}&top_k=${this.plugin.settings.sidebarResultsLimit}`);
       if (!res.ok) throw new Error("Backend unavailable");
       
-      const paths: string[] = await res.json();
+      const results: { path: string, score: number }[] = await res.json();
       listContainer.empty();
 
-      if (paths.length === 0) {
+      if (results.length === 0) {
         listContainer.createEl("p", { text: "No geometric neighbors found in the embedding space.", cls: "sc-muted" });
         return;
       }
 
-      for (const p of paths) {
-        const destFile = this.app.vault.getAbstractFileByPath(p);
+      for (const r of results) {
+        const destFile = this.app.vault.getAbstractFileByPath(r.path);
         if (destFile instanceof TFile) {
           const item = listContainer.createEl("div", { cls: "sc-item" });
           
-          item.createEl("span", { text: destFile.basename, cls: "sc-item-title" });
+          const titleRow = item.createEl("div", { cls: "sc-item-title-row" });
+          titleRow.createEl("span", { text: destFile.basename, cls: "sc-item-title" });
           
-          // Show parent directory for context, unless it's root
+          if (this.plugin.settings.showSimilarityScore) {
+              const perc = (r.score * 100).toFixed(1) + "%";
+              titleRow.createEl("span", { text: perc, cls: "sc-item-score" });
+          }
+          
           const dirPath = destFile.parent?.path === "/" ? "Root" : destFile.parent?.path;
           item.createEl("div", { text: dirPath, cls: "sc-item-path" });
           
-          // Click handler to instantly open the neighbor note
           item.onclick = () => {
             this.app.workspace.getLeaf(false).openFile(destFile);
           };
@@ -344,15 +525,13 @@ class SemanticSearchView extends ItemView {
     } catch (e) {
       listContainer.empty();
       listContainer.createEl("p", { 
-          text: "Error connecting to local vector engine. Is the systemd service running on port 8000?", 
+          text: `Error connecting to local vector engine. Is the systemd service running on port ${this.plugin.settings.backendPort}?`, 
           cls: "sc-error" 
       });
     }
   }
 
-  async onClose() {
-    // Obsidian handles listener cleanup automatically via this.registerEvent
-  }
+  async onClose() { }
 }
 
 // ─────────────────────────────────────────────
@@ -375,13 +554,8 @@ export default class DeepSeekCompletionPlugin extends Plugin {
 
     this.registerEditorExtension([ghostStateField, ghostDecorationField, buildKeymap(this)]);
     
-    // Register the custom Sidebar View
-    this.registerView(
-      VIEW_TYPE_SEMANTIC_SEARCH,
-      (leaf) => new SemanticSearchView(leaf, this)
-    );
+    this.registerView(VIEW_TYPE_SEMANTIC_SEARCH, (leaf) => new SemanticSearchView(leaf, this));
 
-    // Add ribbon icon to easily open the sidebar
     this.addRibbonIcon("git-merge", "Open Semantic Connections", () => {
       this.activateView();
     });
@@ -391,11 +565,22 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       name: "Trigger DeepSeek prefix completion",
       hotkeys: [{ modifiers: ["Alt"], key: " " }],
       editorCallback: (editor: Editor, view: MarkdownView) => {
-        // We will wire up the full generation logic here later.
-        this.setStatus("LLM Generation not yet implemented.", 3000);
+        this.triggerCompletion(editor, view);
       },
     });
     
+    this.addCommand({
+      id: "deepseek-show-context-debug",
+      name: "Show last context debug info",
+      callback: () => {
+        if (!this.lastContextDebug) {
+          this.setStatus("no completion run yet", 4000);
+          return;
+        }
+        new ContextDebugModal(this.app, this.lastContextDebug).open();
+      },
+    });
+
     this.addCommand({
       id: "deepseek-open-sidebar",
       name: "Open Semantic Connections Sidebar",
@@ -420,17 +605,14 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     const leaves = workspace.getLeavesOfType(VIEW_TYPE_SEMANTIC_SEARCH);
     
     if (leaves.length > 0) {
-      // A leaf with our view already exists, use that
       leaf = leaves[0];
     } else {
-      // Create a new leaf in the right sidebar
       leaf = workspace.getRightLeaf(false);
       if (leaf) {
           await leaf.setViewState({ type: VIEW_TYPE_SEMANTIC_SEARCH, active: true });
       }
     }
     
-    // "Reveal" the leaf in case it is hidden or in a collapsed sidebar
     if (leaf) workspace.revealLeaf(leaf);
   }
 
@@ -446,35 +628,427 @@ export default class DeepSeekCompletionPlugin extends Plugin {
   }
   clearStatus(): void { this.setStatus(""); }
 
-  acceptNextSentence(view: EditorView): void { /* omitted for brevity */ }
-  clearGhost(view: EditorView): void { /* omitted for brevity */ }
-  private resetGhostState() { /* omitted for brevity */ }
+  acceptNextSentence(view: EditorView): void {
+    if (this.busy) {
+      this.setStatus("Model is streaming... please wait.", 2000);
+      return;
+    }
+
+    if (this.sentenceIdx >= this.sentences.length) {
+      this.clearGhost(view);
+      return;
+    }
+    const sentence  = this.sentences[this.sentenceIdx++];
+    const pos       = view.state.selection.main.head;
+    const remaining = this.sentences.slice(this.sentenceIdx).join("");
+
+    view.dispatch(
+      view.state.update({
+        changes:   { from: pos, insert: sentence },
+        selection: { anchor: pos + sentence.length },
+        effects: remaining
+          ? effectSetGhost.of({ text: remaining, anchorPos: pos + sentence.length })
+          : effectClearGhost.of(),
+        scrollIntoView: true,
+      })
+    );
+
+    if (remaining) this.setStatus(`${this.sentences.length - this.sentenceIdx} left — Tab / Esc`);
+    else { this.resetGhostState(); this.setStatus("Done", 3000); }
+  }
+
+  clearGhost(view: EditorView): void {
+    view.dispatch({ effects: effectClearGhost.of() });
+    this.resetGhostState();
+    this.clearStatus();
+  }
+
+  private resetGhostState() {
+    this.sentences   = [];
+    this.sentenceIdx = 0;
+  }
 
   // ── Core Engine Context Method ────────────────────────────────────────
 
-  public async computeNativeSemanticSimilarity(startFile: TFile): Promise<{ files: TFile[], timeMs: number }> {
-    if (!this.settings.enableSmartConnections) return { files: [], timeMs: 0 };
+  async triggerCompletion(editor: Editor, view: MarkdownView): Promise<void> {
+    if (this.busy) return;
+    if (!this.settings.apiKey) { this.setStatus("Missing API Key", 5000); return; }
+
+    const cmView = (editor as any).cm as EditorView;
+    if (!cmView) return;
+
+    this.clearGhost(cmView);
+    this.busy = true;
+    this.setStatus("gathering hybrid context…");
+
+    try {
+      const currentFile = view.file;
+      if (!currentFile) throw new Error("No active file.");
+
+      const cursor = editor.getCursor();
+      const anchorPos = cmView.state.selection.main.head;
+      const fullDoc = editor.getRange({ line: 0, ch: 0 }, cursor);
+      const strippedDoc = fullDoc.trimEnd();
+      const trailingSpace = fullDoc.slice(strippedDoc.length);
+
+      const rawTail = strippedDoc.slice(-this.settings.prefixTailChars);
+      const tail = rawTail.replace(/[.!?\u2026\s]+$/, "");
+      const body = strippedDoc.slice(0, strippedDoc.length - rawTail.length).slice(-this.settings.maxBodyChars) + trailingSpace;
+
+      // ── Build Context ──
+      const { contextJson, debugNotes, scStatus, workerTimeMs } = await this.buildHybridContext(currentFile, cursor.line);
+
+      this.lastContextDebug = {
+        timestamp: new Date().toLocaleTimeString(),
+        currentFile: currentFile.path,
+        docTotal: fullDoc.length,
+        tailChars: tail.length,
+        payloadChars: contextJson.length,
+        contextNotes: debugNotes,
+        scStatus,
+        workerTimeMs
+      };
+
+      const messages = this.buildPrompt(body, tail, contextJson, currentFile.basename);
+      this.setStatus("streaming from deepseek...");
+
+      // ── Streamed API Execution ──
+      const result = await callDeepSeekPrefixCompletionStream(
+        this.settings.apiKey, messages, this.settings.maxTokens, this.settings.temperature,
+        (liveText: string) => {
+          let cleanText = liveText.replace(/\\\\/g, "\\");
+          
+          if (tail && cleanText.startsWith(tail)) {
+            cleanText = cleanText.slice(tail.length);
+          } else {
+            const words = tail.split(/\s+/);
+            for (let i = words.length - 1; i >= 0 && words.slice(i).join(" ").length >= 20; i--) {
+              const suffix = words.slice(i).join(" ");
+              if (cleanText.startsWith(suffix)) {
+                cleanText = cleanText.slice(suffix.length).trimStart();
+                break;
+              }
+            }
+          }
+
+          if (cleanText) {
+             cmView.dispatch({ effects: effectSetGhost.of({ text: cleanText, anchorPos }) });
+          }
+        }
+      );
+
+      if (!result.content.trim()) {
+        this.setStatus("empty response — see diagnostic", 6000);
+        new DiagnosticModal(this.app, result.finishReason, result.rawResponse).open();
+        return;
+      }
+
+      let completion = result.content.replace(/\\\\/g, "\\");
+      if (tail && completion.startsWith(tail)) {
+        completion = completion.slice(tail.length);
+      } else {
+        const words = tail.split(/\s+/);
+        for (let i = words.length - 1; i >= 0 && words.slice(i).join(" ").length >= 20; i--) {
+          const suffix = words.slice(i).join(" ");
+          if (completion.startsWith(suffix)) {
+            completion = completion.slice(suffix.length).trimStart();
+            break;
+          }
+        }
+      }
+
+      this.sentences = splitSentences(completion);
+      this.sentenceIdx = 0;
+      cmView.dispatch({ effects: effectSetGhost.of({ text: completion, anchorPos }) });
+      this.setStatus(`${this.sentences.length} sentences ready — Tab / Esc`);
+
+    } catch (err: any) {
+      this.setStatus(`error: ${err.message}`, 8000);
+      console.error("[DeepSeek]", err);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private extractTopologicalEdges(file: TFile): { in_links: string[], out_links: string[] } {
+    const outLinks = new Set<string>();
+    const inLinks = new Set<string>();
+    
+    const cache = this.app.metadataCache.getFileCache(file);
+    const links = [
+        ...(cache?.links ?? []),
+        ...(cache?.embeds ?? []),
+        ...(cache?.frontmatterLinks ?? []) 
+    ];
+
+    for (const link of links) {
+        const linkPath = (link as any).link || (link as any).original;
+        const dest = this.app.metadataCache.getFirstLinkpathDest(linkPath, file.path);
+        if (dest) outLinks.add(dest.basename);
+    }
+
+    const resolved = this.app.metadataCache.resolvedLinks;
+    for (const [srcPath, targets] of Object.entries(resolved)) {
+        if (targets[file.path]) {
+            const srcFile = this.app.vault.getAbstractFileByPath(srcPath);
+            if (srcFile instanceof TFile) inLinks.add(srcFile.basename);
+        }
+    }
+
+    return {
+        in_links: Array.from(inLinks),
+        out_links: Array.from(outLinks)
+    };
+  }
+
+  public async computeNativeSemanticSimilarity(startFile: TFile): Promise<{ results: {file: TFile, score: number}[], timeMs: number }> {
+    if (!this.settings.enableSmartConnections) return { results: [], timeMs: 0 };
     
     const startTime = performance.now();
     try {
-        // Query the local Python FastAPI backend directly
-        const res = await fetch(`http://127.0.0.1:8000/search?path=${encodeURIComponent(startFile.path)}&top_k=${this.settings.semanticTopNFull + this.settings.semanticTopNNamesOnly + 5}`);
+        const res = await fetch(`http://127.0.0.1:${this.settings.backendPort}/search?path=${encodeURIComponent(startFile.path)}&top_k=${this.settings.semanticTopNFull + this.settings.semanticTopNNamesOnly + 5}`);
         
         if (!res.ok) throw new Error(`Python backend error: ${res.status}`);
         
-        const topPaths: string[] = await res.json();
-        const files: TFile[] = [];
+        const backendResults: {path: string, score: number}[] = await res.json();
+        const results: {file: TFile, score: number}[] = [];
         
-        for (const p of topPaths) {
-            const file = this.app.vault.getAbstractFileByPath(p);
-            if (file instanceof TFile && file.extension === "md") files.push(file);
+        for (const r of backendResults) {
+            const file = this.app.vault.getAbstractFileByPath(r.path);
+            if (file instanceof TFile && file.extension === "md") {
+                results.push({ file, score: r.score });
+            }
         }
         
-        return { files, timeMs: performance.now() - startTime };
+        return { results, timeMs: performance.now() - startTime };
     } catch (e) {
         console.error("[DeepSeek] Python Backend fetch error:", e);
-        return { files: [], timeMs: 0 };
+        return { results: [], timeMs: 0 };
     }
+  }
+
+  private async buildHybridContext(startFile: TFile, cursorLine: number) {
+    const debugNotes: ContextNoteInfo[] = [];
+    const includedPaths = new Set<string>([startFile.path]);
+
+    const contextData = {
+      _meta: { 
+        current_note: startFile.basename,
+        instruction: "You are provided with a topological and semantic subgraph of the user's knowledge vault. Use this context to emulate their atomic note-taking style and link to existing concepts.",
+        schema_definitions: {
+          is_truncated: "If true, the note's content was mathematically truncated to fit the context window. Do not assume the text ends abruptly.",
+          content_status: "Explains if the text was completely omitted to save tokens, leaving only structural graph edges (in_links/out_links) for mapping awareness.",
+          semantic_network_titles: "A list of mathematically similar notes represented only by their titles for conceptual awareness."
+        }
+      },
+      degree_1_incoming_full: [] as { title: string; content: string; is_truncated: boolean }[],
+      degree_1_outgoing_full: [] as { title: string; content: string; is_truncated: boolean }[],
+      degree_2_network_metadata: [] as { title: string; content_status: string; in_links: string[]; out_links: string[] }[],
+      semantic_full_with_metadata: [] as { title: string; content: string; is_truncated: boolean; in_links: string[]; out_links: string[]; similarity: number }[],
+      semantic_network_titles: [] as string[],
+    };
+
+    const n1Files_Incoming: TFile[] = [];
+    const n1Files_Outgoing: TFile[] = []; 
+    const resolvedLinks = this.app.metadataCache.resolvedLinks;
+
+    // ─────────────────────────────────────────────
+    // 1. Topology Phase (N_1) - INCOMING (All)
+    // ─────────────────────────────────────────────
+    const incomingN1: TFile[] = [];
+    for (const [srcPath, targets] of Object.entries(resolvedLinks)) {
+        if (targets[startFile.path]) {
+            const f = this.app.vault.getAbstractFileByPath(srcPath);
+            if (f instanceof TFile && f.extension === "md" && !includedPaths.has(f.path)) {
+                incomingN1.push(f);
+                includedPaths.add(f.path);
+            }
+        }
+    }
+
+    for (const n of incomingN1) {
+      const fullText = await this.app.vault.cachedRead(n);
+      const snippet = fullText.slice(0, this.settings.maxCharsPerFullNote);
+      const isTruncated = snippet.length < fullText.length;
+      
+      debugNotes.push({
+        path: n.path, basename: n.basename, source: "topology-degree-1-incoming",
+        charsTaken: snippet.length + n.basename.length,
+        totalChars: n.stat.size,
+        snippet, truncated: isTruncated, edgeMetadataIncluded: false
+      });
+      contextData.degree_1_incoming_full.push({ title: n.basename, content: snippet, is_truncated: isTruncated });
+      n1Files_Incoming.push(n);
+    }
+
+    // ─────────────────────────────────────────────
+    // 1. Topology Phase (N_1) - OUTGOING (Proximity Sorted & Capped)
+    // ─────────────────────────────────────────────
+    const startCache = this.app.metadataCache.getFileCache(startFile);
+    const outgoingN1: { file: TFile, line: number }[] = [];
+    
+    for (const link of [...(startCache?.links ?? []), ...(startCache?.embeds ?? [])]) {
+      const dest = this.app.metadataCache.getFirstLinkpathDest(link.link, startFile.path);
+      if (dest && dest.extension === "md" && !includedPaths.has(dest.path)) {
+        outgoingN1.push({ file: dest, line: link.position.start.line });
+        includedPaths.add(dest.path);
+      }
+    }
+
+    for (const fLink of (startCache as any).frontmatterLinks ?? []) {
+      const dest = this.app.metadataCache.getFirstLinkpathDest(fLink.link, startFile.path);
+      if (dest && dest.extension === "md" && !includedPaths.has(dest.path)) {
+        outgoingN1.push({ file: dest, line: 0 }); 
+        includedPaths.add(dest.path);
+      }
+    }
+
+    const scoredOutgoing = outgoingN1
+      .map(o => ({ ...o, proximityScore: 1 / (Math.abs(o.line - cursorLine) + 1) }))
+      .sort((a, b) => b.proximityScore - a.proximityScore)
+      .slice(0, this.settings.maxOutgoingDegree1Notes);
+
+    for (const n of scoredOutgoing) {
+      const fullText = await this.app.vault.cachedRead(n.file);
+      const snippet = fullText.slice(0, this.settings.maxCharsPerFullNote);
+      const isTruncated = snippet.length < fullText.length;
+      
+      debugNotes.push({
+        path: n.file.path, basename: n.file.basename, source: "topology-degree-1-outgoing",
+        proximityScore: n.proximityScore, 
+        charsTaken: snippet.length + n.file.basename.length,
+        totalChars: n.file.stat.size,
+        snippet, truncated: isTruncated, edgeMetadataIncluded: false
+      });
+      contextData.degree_1_outgoing_full.push({ title: n.file.basename, content: snippet, is_truncated: isTruncated });
+      n1Files_Outgoing.push(n.file);
+    }
+
+    // ─────────────────────────────────────────────
+    // 2. Topology Phase (N_2) - Graph Metadata Only
+    // ─────────────────────────────────────────────
+    const n2Paths = new Set<string>();
+    const prioritizedN1Files = [...n1Files_Outgoing, ...n1Files_Incoming];
+
+    for (const n1 of prioritizedN1Files) {
+      const cache = this.app.metadataCache.getFileCache(n1);
+      const n1Links = [
+          ...(cache?.links ?? []),
+          ...(cache?.embeds ?? []),
+          ...(cache?.frontmatterLinks ?? [])
+      ];
+
+      for (const link of n1Links) {
+         const linkPath = (link as any).link || (link as any).original;
+         const dest = this.app.metadataCache.getFirstLinkpathDest(linkPath, n1.path);
+         if (dest && dest.extension === "md" && !includedPaths.has(dest.path)) n2Paths.add(dest.path);
+      }
+      for (const [srcPath, targets] of Object.entries(resolvedLinks)) {
+         if (targets[n1.path]) {
+            const srcFile = this.app.vault.getAbstractFileByPath(srcPath);
+            if (srcFile instanceof TFile && srcFile.extension === "md" && !includedPaths.has(srcPath)) n2Paths.add(srcPath);
+         }
+      }
+    }
+
+    const n2PathsArray = Array.from(n2Paths).slice(0, this.settings.maxDegree2Notes);
+    for (const p of n2PathsArray) {
+       if (includedPaths.has(p)) continue;
+       const file = this.app.vault.getAbstractFileByPath(p);
+       if (file instanceof TFile && file.extension === "md") {
+          includedPaths.add(p);
+          const meta = this.extractTopologicalEdges(file);
+          debugNotes.push({
+            path: file.path, basename: file.basename, source: "topology-degree-2",
+            charsTaken: JSON.stringify({title: file.basename, ...meta}).length,
+            totalChars: file.stat.size,
+            snippet: "", truncated: true, edgeMetadataIncluded: true
+          });
+          contextData.degree_2_network_metadata.push({ title: file.basename, content_status: "omitted (metadata only)", ...meta });
+       }
+    }
+
+    // ─────────────────────────────────────────────
+    // 3. Semantic Phase (S_k)
+    // ─────────────────────────────────────────────
+    let scStatus = "Disabled";
+    let workerTimeMs = 0;
+    
+    if (this.settings.enableSmartConnections) {
+      scStatus = "Async Math Success";
+      
+      const semanticResult = await this.computeNativeSemanticSimilarity(startFile);
+      const semanticFiles = semanticResult.results;
+      workerTimeMs = semanticResult.timeMs;
+      
+      if (semanticFiles.length === 0) {
+        scStatus = "No Cached Vector/Fallback";
+      } else {
+        let semFullCount = 0;
+        let semNamesCount = 0;
+
+        for (const {file, score} of semanticFiles) {
+          if (includedPaths.has(file.path)) continue;
+          includedPaths.add(file.path);
+
+          let snippet = "";
+          let charsTaken = 0;
+          let totalChars = file.stat.size;
+          let truncated = false;
+          let edgeMetadataIncluded = false;
+          
+          if (semFullCount < this.settings.semanticTopNFull) {
+            const fullText = await this.app.vault.cachedRead(file);
+            snippet = fullText.slice(0, this.settings.maxCharsPerFullNote);
+            const meta = this.extractTopologicalEdges(file);
+            
+            charsTaken = snippet.length + JSON.stringify({title: file.basename, ...meta}).length;
+            truncated = snippet.length < fullText.length;
+            edgeMetadataIncluded = true;
+            semFullCount++;
+            
+            contextData.semantic_full_with_metadata.push({ title: file.basename, content: snippet, is_truncated: truncated, similarity: score, ...meta });
+          } else if (semNamesCount < this.settings.semanticTopNNamesOnly) {
+            truncated = true;
+            charsTaken = file.basename.length;
+            semNamesCount++;
+            
+            contextData.semantic_network_titles.push(file.basename);
+          } else {
+            break; 
+          }
+
+          debugNotes.push({
+            path: file.path, basename: file.basename, source: "semantic",
+            proximityScore: score,
+            charsTaken, totalChars, snippet, truncated, edgeMetadataIncluded
+          });
+        }
+      }
+    }
+
+    const cleanedContextData = Object.fromEntries(
+      Object.entries(contextData).filter(([_, v]) => !Array.isArray(v) || v.length > 0)
+    );
+
+    return {
+      contextJson: JSON.stringify(cleanedContextData, null, 2),
+      debugNotes, scStatus, workerTimeMs
+    };
+  }
+
+  private buildPrompt(body: string, tail: string, contextJson: string, currentFileTitle: string): DeepSeekMessage[] {
+    const sys = "You are an expert writing assistant in Obsidian. Continue the note exactly from the end. NEVER repeat existing text. Use the provided JSON knowledge graph to weave in concepts and [[wikilinks]] seamlessly. Match the academic, rigorous style.";
+    let user = `[Current Note: ${currentFileTitle}]\n\n`;
+    if (contextJson.length > 20) user += `<vault_context>\n${contextJson}\n</vault_context>\n\n`;
+    if (body) user += `<document_body>\n${body}\n</document_body>\n\n`;
+    user += `Continue the text exactly where the assistant message ends.`;
+
+    return [
+      { role: "system", content: sys },
+      { role: "user", content: user },
+      { role: "assistant", content: tail || "", prefix: true },
+    ];
   }
 
   private injectStyles() {
@@ -492,7 +1066,9 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       .sc-list { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; }
       .sc-item { padding: 8px; border-radius: 6px; cursor: pointer; transition: background 0.15s ease; border: 1px solid transparent; }
       .sc-item:hover { background: var(--background-modifier-hover); border-color: var(--background-modifier-border); }
-      .sc-item-title { font-weight: 500; font-size: 14px; color: var(--text-normal); display: block; }
+      .sc-item-title-row { display: flex; justify-content: space-between; align-items: baseline; }
+      .sc-item-title { font-weight: 500; font-size: 14px; color: var(--text-normal); }
+      .sc-item-score { font-size: 11px; color: var(--text-muted); font-family: var(--font-monospace); }
       .sc-item-path { font-size: 11px; color: var(--text-faint); margin-top: 4px; font-family: var(--font-monospace); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     `;
     document.head.appendChild(style);
@@ -524,5 +1100,22 @@ class DeepSeekSettingTab extends PluginSettingTab {
       .setName("Enable Smart Connections")
       .setDesc("Use local vector embeddings to find semantically similar notes.")
       .addToggle(t => t.setValue(this.plugin.settings.enableSmartConnections).onChange(async v => { this.plugin.settings.enableSmartConnections = v; await this.plugin.saveSettings(); }));
+      
+    containerEl.createEl("h3", { text: "UI Customization" });
+
+    new Setting(containerEl)
+      .setName("Sidebar Max Notes")
+      .setDesc("Number of semantically similar notes to show in the sidebar.")
+      .addText(t => t.setValue(String(this.plugin.settings.sidebarResultsLimit)).onChange(async v => { this.plugin.settings.sidebarResultsLimit = Number(v); await this.plugin.saveSettings(); }));
+
+    new Setting(containerEl)
+      .setName("Show Similarity Score")
+      .setDesc("Display the exact mathematical projection score in the sidebar UI.")
+      .addToggle(t => t.setValue(this.plugin.settings.showSimilarityScore).onChange(async v => { this.plugin.settings.showSimilarityScore = v; await this.plugin.saveSettings(); }));
+      
+    new Setting(containerEl)
+      .setName("Backend Daemon Port")
+      .setDesc("Port number where your python FastAPI server is running.")
+      .addText(t => t.setValue(String(this.plugin.settings.backendPort)).onChange(async v => { this.plugin.settings.backendPort = Number(v); await this.plugin.saveSettings(); }));
   }
 }
