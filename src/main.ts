@@ -590,7 +590,8 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         this.settings.apiKey, messages, this.settings.maxTokens, this.settings.temperature, 
         this.abortController.signal,
         (liveText: string) => { 
-          let cleanText = liveText.replace(/\\\\/g, "\\"); 
+          // Smart Regex: Only un-escape if followed by letters or brackets (LaTeX commands)
+          let cleanText = liveText.replace(/\\\\(?=[a-zA-Z_\[\]{}])/g, "\\"); 
           if (tail && cleanText.startsWith(tail)) { 
             cleanText = cleanText.slice(tail.length); 
           } else { 
@@ -610,7 +611,8 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         return; 
       } 
 
-      let completion = result.content.replace(/\\\\/g, "\\"); 
+      // Smart Regex applied to final completion string as well
+      let completion = result.content.replace(/\\\\(?=[a-zA-Z_\[\]{}])/g, "\\"); 
       if (tail && completion.startsWith(tail)) { 
         completion = completion.slice(tail.length); 
       } else { 
