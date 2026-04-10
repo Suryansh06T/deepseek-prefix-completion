@@ -14,6 +14,7 @@ import {
   PluginSettingTab, 
   Setting, 
   TFile, 
+  TFolder,
   ItemView,
   WorkspaceLeaf
 } from "obsidian"; 
@@ -44,6 +45,7 @@ interface DeepSeekSettings {
   prefixTailChars: number; 
   temperature: number; 
   systemPrompt: string;
+  bufferDirectory: string;
   
   // Hybrid Context Settings 
   enableSmartConnections: boolean; 
@@ -67,6 +69,7 @@ const DEFAULT_SETTINGS: DeepSeekSettings = {
   prefixTailChars: 400, 
   temperature: 0.7, 
   systemPrompt: "You are an expert writing assistant in Obsidian. Continue the note exactly from the end. NEVER repeat existing text. Use the provided JSON knowledge graph to weave in concepts and [[wikilinks]] seamlessly. Match the academic, rigorous style. Always use `$$` for block equations and `$` for inline math.",
+  bufferDirectory: "07 - Buffer/",
   
   enableSmartConnections: true, 
   semanticTopNFull: 5, 
@@ -546,6 +549,41 @@ export default class DeepSeekCompletionPlugin extends Plugin {
 
   private resetGhostState() { this.sentences = []; this.sentenceIdx = 0; } 
 
+  // ── Context Builders ──────────────────────────────────────── 
+
+  private getBufferContext(currentFile: TFile): string {
+    const dirPath = this.settings.bufferDirectory.replace(/\/$/, "");
+    const folder = this.app.vault.getAbstractFileByPath(dirPath);
+    if (!(folder instanceof TFolder)) return "";
+
+    const bufferFiles = folder.children.filter((f): f is TFile => 
+      f instanceof TFile && f.extension === "md" && f.path !== currentFile.path
+    );
+
+    if (bufferFiles.length === 0) return "";
+
+    // Ascending sort (oldest to newest) to preserve KV cache hits at the start
+    bufferFiles.sort((a, b) => a.stat.mtime - b.stat.mtime);
+
+    let bufferString = "<working_buffer>\n";
+    for (const file of bufferFiles) {
+      const cache = this.app.metadataCache.getFileCache(file);
+      const frontmatter = cache?.frontmatter;
+      
+      let aliasInfo = "";
+      if (frontmatter) {
+        const rawAliases = frontmatter.aliases || frontmatter.alias;
+        if (rawAliases) {
+          const aliasArray = Array.isArray(rawAliases) ? rawAliases : [rawAliases];
+          aliasInfo = ` (Aliases: ${aliasArray.join(", ")})`;
+        }
+      }
+      bufferString += `- [[${file.basename}]]${aliasInfo}\n`;
+    }
+    bufferString += "</working_buffer>\n\n";
+    return bufferString;
+  }
+
   // ── Core Engine ────────────────────────────────────────────── 
 
   async triggerCompletion(editor: Editor, view: MarkdownView): Promise<void> { 
@@ -578,13 +616,16 @@ export default class DeepSeekCompletionPlugin extends Plugin {
 
       // ── Build Context ── 
       const { contextJson, debugNotes, scStatus, workerTimeMs } = await this.buildHybridContext(currentFile); 
+      
+      // Build Synchronous Buffer Context
+      const bufferContextString = this.getBufferContext(currentFile);
 
       this.lastContextDebug = { 
         timestamp: new Date().toLocaleTimeString(), currentFile: currentFile.path, docTotal: fullDoc.length, 
         tailChars: tail.length, payloadChars: contextJson.length, contextNotes: debugNotes, scStatus, workerTimeMs 
       }; 
 
-      const messages = this.buildPrompt(body, tail, contextJson, currentFile.basename); 
+      const messages = this.buildPrompt(body, tail, contextJson, currentFile.basename, bufferContextString); 
       this.setStatus("streaming from deepseek..."); 
 
       const result = await callDeepSeekPrefixCompletionStream( 
@@ -638,8 +679,6 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       this.abortController = null;
     } 
   } 
-
-  // ── Context Builders ──────────────────────────────────────── 
 
   private extractTopologicalEdges(file: TFile): { in_links: string[], out_links: string[] } { 
     const outLinks = new Set<string>(); 
@@ -854,9 +893,11 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     return { contextJson: JSON.stringify(cleanedContextData, null, 2), debugNotes, scStatus, workerTimeMs }; 
   } 
 
-  private buildPrompt(body: string, tail: string, contextJson: string, currentFileTitle: string): DeepSeekMessage[] { 
+  private buildPrompt(body: string, tail: string, contextJson: string, currentFileTitle: string, bufferContext: string): DeepSeekMessage[] { 
     // OPTIMIZATION 4: Ordered explicitly from Most Static to Most Volatile
-    const sys = this.settings.systemPrompt;
+    let sys = this.settings.systemPrompt;
+    if (bufferContext) sys += `\n\n${bufferContext}`;
+
     let user = `[Current Note: ${currentFileTitle}]\n\n`; 
     if (contextJson.length > 20) user += `<vault_context>\n${contextJson}\n</vault_context>\n\n`; 
     if (body) user += `<document_body>\n${body}\n</document_body>\n\n`; 
@@ -925,6 +966,14 @@ class DeepSeekSettingTab extends PluginSettingTab {
           await this.plugin.saveSettings();
         });
       });
+
+    new Setting(containerEl)
+      .setName("Buffer Directory")
+      .setDesc("Directory containing active working notes. These will be automatically injected into the system prompt to guide completions.")
+      .addText(t => t.setValue(this.plugin.settings.bufferDirectory).onChange(async v => { 
+        this.plugin.settings.bufferDirectory = v; 
+        await this.plugin.saveSettings(); 
+      }));
 
     containerEl.createEl("h3", { text: "Hybrid Context Settings" }); 
 
