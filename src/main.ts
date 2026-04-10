@@ -2,6 +2,7 @@
  * * Hybrid Context Engine: 
  * Restores Native Obsidian N1/N2 Topological Traversal for Maximum Style Context.
  * Offloads dense Vector Math to local Python FastAPI Daemon.
+ * Optimized for Prefix Caching via strict deterministic payloads.
  */ 
 
 import { 
@@ -41,7 +42,6 @@ interface DeepSeekSettings {
   apiKey: string; 
   maxTokens: number; 
   prefixTailChars: number; 
-  maxBodyChars: number; 
   temperature: number; 
   systemPrompt: string;
   
@@ -65,7 +65,6 @@ const DEFAULT_SETTINGS: DeepSeekSettings = {
   apiKey: "", 
   maxTokens: 300, 
   prefixTailChars: 400, 
-  maxBodyChars: 3000, 
   temperature: 0.7, 
   systemPrompt: "You are an expert writing assistant in Obsidian. Continue the note exactly from the end. NEVER repeat existing text. Use the provided JSON knowledge graph to weave in concepts and [[wikilinks]] seamlessly. Match the academic, rigorous style. Always use `$$` for block equations and `$` for inline math.",
   
@@ -573,10 +572,12 @@ export default class DeepSeekCompletionPlugin extends Plugin {
 
       const rawTail = strippedDoc.slice(-this.settings.prefixTailChars); 
       const tail = rawTail.replace(/[.!?\u2026\s]+$/, ""); 
-      const body = strippedDoc.slice(0, strippedDoc.length - rawTail.length).slice(-this.settings.maxBodyChars) + trailingSpace; 
+      
+      // OPTIMIZATION 1: Send the entire document up to the tail. No sliding window.
+      const body = strippedDoc.slice(0, strippedDoc.length - rawTail.length) + trailingSpace; 
 
       // ── Build Context ── 
-      const { contextJson, debugNotes, scStatus, workerTimeMs } = await this.buildHybridContext(currentFile, cursor.line); 
+      const { contextJson, debugNotes, scStatus, workerTimeMs } = await this.buildHybridContext(currentFile); 
 
       this.lastContextDebug = { 
         timestamp: new Date().toLocaleTimeString(), currentFile: currentFile.path, docTotal: fullDoc.length, 
@@ -590,7 +591,6 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         this.settings.apiKey, messages, this.settings.maxTokens, this.settings.temperature, 
         this.abortController.signal,
         (liveText: string) => { 
-          // Smart Regex: Only un-escape if followed by letters or brackets (LaTeX commands)
           let cleanText = liveText.replace(/\\\\(?=[a-zA-Z_\[\]{}])/g, "\\"); 
           if (tail && cleanText.startsWith(tail)) { 
             cleanText = cleanText.slice(tail.length); 
@@ -611,7 +611,6 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         return; 
       } 
 
-      // Smart Regex applied to final completion string as well
       let completion = result.content.replace(/\\\\(?=[a-zA-Z_\[\]{}])/g, "\\"); 
       if (tail && completion.startsWith(tail)) { 
         completion = completion.slice(tail.length); 
@@ -666,7 +665,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     return { in_links: Array.from(inLinks), out_links: Array.from(outLinks) }; 
   } 
 
-  private async buildHybridContext(startFile: TFile, cursorLine: number) { 
+  private async buildHybridContext(startFile: TFile) { 
     const debugNotes: ContextNoteInfo[] = []; 
     const includedPaths = new Set<string>([startFile.path]); 
 
@@ -714,15 +713,15 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     } 
 
     // ───────────────────────────────────────────── 
-    // 1. Topology Phase (N_1) - OUTGOING (Proximity Sorted & Capped) 
+    // 1. Topology Phase (N_1) - OUTGOING (Alphabetical & Capped) 
     // ───────────────────────────────────────────── 
     const startCache = this.app.metadataCache.getFileCache(startFile); 
-    const outgoingN1: { file: TFile, line: number }[] = []; 
+    const outgoingN1: TFile[] = []; 
     
     for (const link of [...(startCache?.links ?? []), ...(startCache?.embeds ?? [])]) { 
       const dest = this.app.metadataCache.getFirstLinkpathDest(link.link, startFile.path); 
       if (dest && dest.extension === "md" && !includedPaths.has(dest.path)) { 
-        outgoingN1.push({ file: dest, line: link.position.start.line }); 
+        outgoingN1.push(dest); 
         includedPaths.add(dest.path); 
       } 
     } 
@@ -730,28 +729,28 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     for (const fLink of (startCache as any).frontmatterLinks ?? []) { 
       const dest = this.app.metadataCache.getFirstLinkpathDest(fLink.link, startFile.path); 
       if (dest && dest.extension === "md" && !includedPaths.has(dest.path)) { 
-        outgoingN1.push({ file: dest, line: 0 });  
+        outgoingN1.push(dest);  
         includedPaths.add(dest.path); 
       } 
     } 
 
+    // OPTIMIZATION 2: Removed cursor proximity scoring. Deterministic alphabetical sort.
     const scoredOutgoing = outgoingN1 
-      .map(o => ({ ...o, proximityScore: 1 / (Math.abs(o.line - cursorLine) + 1) })) 
-      .sort((a, b) => b.proximityScore - a.proximityScore) 
+      .sort((a, b) => a.basename.localeCompare(b.basename)) 
       .slice(0, this.settings.maxOutgoingDegree1Notes); 
 
     for (const n of scoredOutgoing) { 
-      const fullText = await this.app.vault.cachedRead(n.file); 
+      const fullText = await this.app.vault.cachedRead(n); 
       const snippet = fullText.slice(0, this.settings.maxCharsPerFullNote); 
       const isTruncated = snippet.length < fullText.length; 
       
       debugNotes.push({ 
-        path: n.file.path, basename: n.file.basename, source: "topology-degree-1-outgoing", 
-        proximityScore: n.proximityScore, charsTaken: snippet.length + n.file.basename.length, 
-        totalChars: n.file.stat.size, snippet, truncated: isTruncated, edgeMetadataIncluded: false 
+        path: n.path, basename: n.basename, source: "topology-degree-1-outgoing", 
+        charsTaken: snippet.length + n.basename.length, 
+        totalChars: n.stat.size, snippet, truncated: isTruncated, edgeMetadataIncluded: false 
       }); 
-      contextData.degree_1_outgoing_full.push({ title: n.file.basename, content: snippet, is_truncated: isTruncated }); 
-      n1Files_Outgoing.push(n.file); 
+      contextData.degree_1_outgoing_full.push({ title: n.basename, content: snippet, is_truncated: isTruncated }); 
+      n1Files_Outgoing.push(n); 
     } 
 
     // ───────────────────────────────────────────── 
@@ -821,19 +820,19 @@ export default class DeepSeekCompletionPlugin extends Plugin {
                 if (!(file instanceof TFile)) continue;
 
                 if (semFullCount < this.settings.semanticTopNFull) {
-                    // Full Context (Style Anchor) via Obsidian Cache
                     const fullText = await this.app.vault.cachedRead(file);
                     const snippet = fullText.slice(0, this.settings.maxCharsPerFullNote);
                     const isTruncated = snippet.length < fullText.length;
                     
-                    contextData.semantic_bridges.push({ title: file.basename, strategy: "semantic_full", similarity_score: r.score, exact_chunk: snippet });
+                    // OPTIMIZATION 3: Removed float `r.score` from the prompt payload to prevent cache invalidation
+                    contextData.semantic_bridges.push({ title: file.basename, strategy: "semantic_full", exact_chunk: snippet }); 
                     debugNotes.push({ path: file.path, basename: file.basename, source: "semantic-full", proximityScore: r.score, charsTaken: snippet.length, totalChars: file.stat.size, snippet, truncated: isTruncated, edgeMetadataIncluded: false });
                     semFullCount++;
                 } 
                 else if (semChunkCount < this.settings.semanticTopNChunks) {
-                    // Exact Chunk (Fact Grounding) via Python response
                     const content = r.content || "";
-                    contextData.semantic_bridges.push({ title: file.basename, strategy: "semantic_chunk", similarity_score: r.score, exact_chunk: content });
+                    // OPTIMIZATION 3: Removed float `r.score`
+                    contextData.semantic_bridges.push({ title: file.basename, strategy: "semantic_chunk", exact_chunk: content }); 
                     debugNotes.push({ path: file.path, basename: file.basename, source: "semantic-chunk", proximityScore: r.score, charsTaken: content.length, totalChars: file.stat.size || content.length, snippet: content, truncated: true, edgeMetadataIncluded: false });
                     semChunkCount++;
                 } else {
@@ -841,15 +840,22 @@ export default class DeepSeekCompletionPlugin extends Plugin {
                 }
             }
         } else { scStatus = "FastAPI Error"; }
-      } catch (e) { scStatus = "FastAPI Offline"; } // Graceful Degradation applied seamlessly. 
+      } catch (e) { scStatus = "FastAPI Offline"; } 
       workerTimeMs = performance.now() - startTime;
     } 
+
+    // OPTIMIZATION 3: Enforce strict deterministic sorting before JSON stringification
+    contextData.degree_1_incoming_full.sort((a, b) => a.title.localeCompare(b.title));
+    contextData.degree_1_outgoing_full.sort((a, b) => a.title.localeCompare(b.title));
+    contextData.degree_2_network_metadata.sort((a, b) => a.title.localeCompare(b.title));
+    contextData.semantic_bridges.sort((a, b) => a.title.localeCompare(b.title));
 
     const cleanedContextData = Object.fromEntries( Object.entries(contextData).filter(([_, v]) => !Array.isArray(v) || v.length > 0) ); 
     return { contextJson: JSON.stringify(cleanedContextData, null, 2), debugNotes, scStatus, workerTimeMs }; 
   } 
 
   private buildPrompt(body: string, tail: string, contextJson: string, currentFileTitle: string): DeepSeekMessage[] { 
+    // OPTIMIZATION 4: Ordered explicitly from Most Static to Most Volatile
     const sys = this.settings.systemPrompt;
     let user = `[Current Note: ${currentFileTitle}]\n\n`; 
     if (contextJson.length > 20) user += `<vault_context>\n${contextJson}\n</vault_context>\n\n`; 
@@ -941,7 +947,7 @@ class DeepSeekSettingTab extends PluginSettingTab {
 
     new Setting(containerEl) 
       .setName("Max Outgoing Degree-1 Notes") 
-      .setDesc("Maximum OUTGOING links (closest to cursor) to pull into context. (Incoming links are unlimited).") 
+      .setDesc("Maximum OUTGOING links to pull into context. (Incoming links are unlimited).") 
       .addText(t => t.setValue(String(this.plugin.settings.maxOutgoingDegree1Notes)).onChange(async v => { this.plugin.settings.maxOutgoingDegree1Notes = Number(v); await this.plugin.saveSettings(); })); 
 
     new Setting(containerEl) 
