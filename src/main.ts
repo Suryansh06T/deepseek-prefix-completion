@@ -130,7 +130,7 @@ class DiagnosticModal extends Modal {
 interface ContextNoteInfo { 
   path: string; 
   basename: string; 
-  source: "topology-degree-1-incoming" | "topology-degree-1-outgoing" | "topology-degree-2" | "semantic-full" | "semantic-chunk"; 
+  source: "topology-degree-1-incoming" | "topology-degree-1-outgoing" | "topology-degree-2" | "semantic-full" | "semantic-chunk" | "buffer"; 
   proximityScore?: number; 
   charsTaken: number; 
   totalChars: number; 
@@ -165,13 +165,14 @@ class ContextDebugModal extends Modal {
     const d1OutCount = info.contextNotes.filter(n => n.source === "topology-degree-1-outgoing").length; 
     const d2Count = info.contextNotes.filter(n => n.source === "topology-degree-2").length; 
     const semCount = info.contextNotes.filter(n => n.source.startsWith("semantic")).length; 
+    const bufCount = info.contextNotes.filter(n => n.source === "buffer").length;
 
     const infoGrid = contentEl.createEl("div"); 
     infoGrid.style.cssText = "display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 20px; font-size: 13px; font-weight: normal;"; 
     infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">File:</span> ${info.currentFile}`; 
     infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">Vector Math:</span> ${info.scStatus} <span style="color:var(--color-purple); font-family:var(--font-monospace)">(${info.workerTimeMs.toFixed(1)}ms)</span>`; 
     infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">Payload Size:</span> ${info.payloadChars} chars <span style="color:var(--text-muted)">(~${approxTokens} tokens)</span>`; 
-    infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">Nodes:</span> ${d1InCount} in, ${d1OutCount} out, ${d2Count} meta, ${semCount} sem`; 
+    infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">Nodes:</span> ${d1InCount} in, ${d1OutCount} out, ${d2Count} meta, ${semCount} sem, ${bufCount} buf`; 
 
     const noteTable = contentEl.createEl("table"); 
     noteTable.style.cssText = "width:100%; border-collapse:collapse; margin-top:10px;"; 
@@ -185,11 +186,12 @@ class ContextDebugModal extends Modal {
       const row = noteTable.createEl("tr"); 
       let reasonText = n.source; let badgeColor = "#ffffff"; let badgeBg = "rgba(255,255,255,0.1)"; 
       
-      if (n.source === "topology-degree-1-incoming") { reasonText = "Deg-1 In"; badgeColor = "#8ab4f8"; badgeBg = "rgba(138, 180, 248, 0.15)"; } 
-      else if (n.source === "topology-degree-1-outgoing") { reasonText = "Deg-1 Out"; badgeColor = "#81c995"; badgeBg = "rgba(129, 201, 149, 0.15)"; } 
-      else if (n.source === "topology-degree-2") { reasonText = "Deg-2 Meta"; badgeColor = "#c58af9"; badgeBg = "rgba(197, 138, 249, 0.15)"; } 
-      else if (n.source === "semantic-full") { reasonText = "Sem (Full)"; badgeColor = "#fca311"; badgeBg = "rgba(252, 163, 17, 0.2)"; }
-      else if (n.source === "semantic-chunk") { reasonText = "Sem (Chunk)"; badgeColor = "#fca311"; badgeBg = "rgba(252, 163, 17, 0.1)"; }
+      if (n.source === "topology-degree-1-incoming") { reasonText = "N_1 (in)"; badgeColor = "#8ab4f8"; badgeBg = "rgba(138, 180, 248, 0.15)"; } 
+      else if (n.source === "topology-degree-1-outgoing") { reasonText = "N_1 (out)"; badgeColor = "#81c995"; badgeBg = "rgba(129, 201, 149, 0.15)"; } 
+      else if (n.source === "topology-degree-2") { reasonText = "N_2 (meta)"; badgeColor = "#c58af9"; badgeBg = "rgba(197, 138, 249, 0.15)"; } 
+      else if (n.source === "semantic-full") { reasonText = "S_k (full)"; badgeColor = "#fca311"; badgeBg = "rgba(252, 163, 17, 0.2)"; }
+      else if (n.source === "semantic-chunk") { reasonText = "S_k (chunk)"; badgeColor = "#fca311"; badgeBg = "rgba(252, 163, 17, 0.1)"; }
+      else if (n.source === "buffer") { reasonText = "N_B (buf)"; badgeColor = "#4fc3f7"; badgeBg = "rgba(79, 195, 247, 0.15)"; }
 
       const fractionText = `${n.charsTaken} / ${n.totalChars} ${n.truncated ? "(Trunc)" : "(Full)"}`; 
       const cells = [ n.basename, reasonText, fractionText, n.proximityScore ? n.proximityScore.toFixed(3) : "—" ]; 
@@ -551,7 +553,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
 
   // ── Context Builders ──────────────────────────────────────── 
 
-  private getBufferContext(currentFile: TFile): string {
+  private getBufferContext(currentFile: TFile, debugNotes: ContextNoteInfo[]): string {
     const dirPath = this.settings.bufferDirectory.replace(/\/$/, "");
     const folder = this.app.vault.getAbstractFileByPath(dirPath);
     if (!(folder instanceof TFolder)) return "";
@@ -578,7 +580,20 @@ export default class DeepSeekCompletionPlugin extends Plugin {
           aliasInfo = ` (Aliases: ${aliasArray.join(", ")})`;
         }
       }
-      bufferString += `- [[${file.basename}]]${aliasInfo}\n`;
+      
+      const line = `- [[${file.basename}]]${aliasInfo}\n`;
+      bufferString += line;
+      
+      debugNotes.push({
+        path: file.path, 
+        basename: file.basename, 
+        source: "buffer", 
+        charsTaken: line.length, 
+        totalChars: file.stat.size, 
+        snippet: line.trim(), 
+        truncated: true, 
+        edgeMetadataIncluded: false
+      });
     }
     bufferString += "</working_buffer>\n\n";
     return bufferString;
@@ -618,11 +633,17 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       const { contextJson, debugNotes, scStatus, workerTimeMs } = await this.buildHybridContext(currentFile); 
       
       // Build Synchronous Buffer Context
-      const bufferContextString = this.getBufferContext(currentFile);
+      const bufferContextString = this.getBufferContext(currentFile, debugNotes);
 
       this.lastContextDebug = { 
-        timestamp: new Date().toLocaleTimeString(), currentFile: currentFile.path, docTotal: fullDoc.length, 
-        tailChars: tail.length, payloadChars: contextJson.length, contextNotes: debugNotes, scStatus, workerTimeMs 
+        timestamp: new Date().toLocaleTimeString(), 
+        currentFile: currentFile.path, 
+        docTotal: fullDoc.length, 
+        tailChars: tail.length, 
+        payloadChars: contextJson.length + bufferContextString.length, 
+        contextNotes: debugNotes, 
+        scStatus, 
+        workerTimeMs 
       }; 
 
       const messages = this.buildPrompt(body, tail, contextJson, currentFile.basename, bufferContextString); 
