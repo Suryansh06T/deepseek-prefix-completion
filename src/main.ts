@@ -67,7 +67,7 @@ const DEFAULT_SETTINGS: DeepSeekSettings = {
   apiKey: "", 
   maxTokens: 300, 
   prefixTailChars: 400, 
-  temperature: 0.7, 
+  temperature: 0.1, 
   systemPrompt: "You are an expert writing assistant in Obsidian. Continue the note exactly from the end. NEVER repeat existing text. Use the provided JSON knowledge graph to weave in concepts and [[wikilinks]] seamlessly. Match the academic, rigorous style. Always use `$$` for block equations and `$` for inline math.",
   bufferDirectory: "07 - Buffer/",
   
@@ -974,6 +974,17 @@ class DeepSeekSettingTab extends PluginSettingTab {
     new Setting(containerEl).setName("DeepSeek API key").addText(t => t.setValue(this.plugin.settings.apiKey).onChange(async v => { this.plugin.settings.apiKey = v; await this.plugin.saveSettings(); })); 
     new Setting(containerEl).setName("Max Tokens").addText(t => t.setValue(String(this.plugin.settings.maxTokens)).onChange(async v => { this.plugin.settings.maxTokens = Number(v); await this.plugin.saveSettings(); })); 
     
+    new Setting(containerEl)
+      .setName("Temperature")
+      .setDesc("Sampling temperature (e.g., 0.0 to 2.0). Lower is more focused and deterministic.")
+      .addText(t => t.setValue(String(this.plugin.settings.temperature)).onChange(async v => {
+        const temp = Number(v);
+        if (!isNaN(temp)) {
+            this.plugin.settings.temperature = temp;
+            await this.plugin.saveSettings();
+        }
+      }));
+
     containerEl.createEl("h3", { text: "System Prompt Definition" });
     
     new Setting(containerEl)
