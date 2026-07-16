@@ -68,6 +68,11 @@ interface DeepSeekSettings {
   sidebarResultsLimit: number;
   showSimilarityScore: boolean;
   backendPort: number;
+
+  // Thinking Mode
+  thinkingModel: string;
+  thinkingMaxTokens: number;
+  thinkingReasoningEffort: "high" | "max";
 }
 
 const DEFAULT_SETTINGS: DeepSeekSettings = {
@@ -90,6 +95,10 @@ const DEFAULT_SETTINGS: DeepSeekSettings = {
   sidebarResultsLimit: 15,
   showSimilarityScore: true,
   backendPort: 8000,
+
+  thinkingModel: "deepseek-v4-pro",
+  thinkingMaxTokens: 400,
+  thinkingReasoningEffort: "high",
 };
 
 // ─────────────────────────────────────────────
@@ -548,16 +557,24 @@ async function callDeepSeekPrefixCompletionStream(
   maxTokens: number,
   temperature: number,
   signal: AbortSignal,
-  onChunk: (text: string) => void
+  onChunk: (text: string) => void,
+  options?: {
+    model?: string;
+    reasoningEffort?: "high" | "max";
+  }
 ) {
-  const payload = {
-    model: "deepseek-chat",
+  const payload: Record<string, any> = {
+    model: options?.model ?? "deepseek-chat",
     messages,
     max_tokens: maxTokens,
     temperature,
     stream: true,
     stream_options: { include_usage: true },
   };
+  if (options?.reasoningEffort) {
+    payload.reasoning_effort = options.reasoningEffort;
+    payload.extra_body = { thinking: { type: "enabled" } };
+  }
 
   const res = await fetch("https://api.deepseek.com/beta/chat/completions", {
     method: "POST",
@@ -670,7 +687,16 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       name: "Trigger DeepSeek prefix completion",
       hotkeys: [{ modifiers: ["Alt"], key: " " }],
       editorCallback: (editor: Editor, view: MarkdownView) => {
-        this.triggerCompletion(editor, view);
+        this.triggerCompletion(editor, view, "normal");
+      },
+    });
+
+    this.addCommand({
+      id: "deepseek-trigger-thinking-completion",
+      name: "Trigger DeepSeek thinking completion (V4 Pro)",
+      hotkeys: [{ modifiers: ["Alt", "Shift"], key: " " }],
+      editorCallback: (editor: Editor, view: MarkdownView) => {
+        this.triggerCompletion(editor, view, "thinking");
       },
     });
 
@@ -835,12 +861,18 @@ export default class DeepSeekCompletionPlugin extends Plugin {
 
   // ── Core Engine ───────────────────────────────────────────────
 
-  async triggerCompletion(editor: Editor, view: MarkdownView): Promise<void> {
+  async triggerCompletion(editor: Editor, view: MarkdownView, mode: "normal" | "thinking" = "normal"): Promise<void> {
     if (this.busy) return;
     if (!this.settings.apiKey) {
       this.setStatus("Missing API Key", 5000);
       return;
     }
+
+    const thinking = mode === "thinking";
+    const model = thinking ? this.settings.thinkingModel : "deepseek-chat";
+    const maxTokens = thinking ? this.settings.thinkingMaxTokens : this.settings.maxTokens;
+    const reasoningEffort = thinking ? this.settings.thinkingReasoningEffort : undefined;
+    const statusTag = thinking ? " (thinking)" : "";
 
     const cmView = (editor as any).cm as EditorView;
     if (!cmView) return;
@@ -848,7 +880,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     this.clearGhost(cmView);
     this.busy = true;
     this.abortController = new AbortController();
-    this.setStatus("gathering hybrid context…");
+    this.setStatus(`gathering hybrid context${statusTag}…`);
 
     try {
       const currentFile = view.file;
@@ -896,12 +928,12 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         currentFile.basename,
         bufferContextString
       );
-      this.setStatus("streaming from deepseek...");
+      this.setStatus(`streaming from deepseek${statusTag}...`);
 
       const result = await callDeepSeekPrefixCompletionStream(
         this.settings.apiKey,
         messages,
-        this.settings.maxTokens,
+        maxTokens,
         this.settings.temperature,
         this.abortController.signal,
         (liveText: string) => {
@@ -926,7 +958,8 @@ export default class DeepSeekCompletionPlugin extends Plugin {
             cmView.dispatch({
               effects: effectSetGhost.of({ text: cleanText, anchorPos }),
             });
-        }
+        },
+        { model, ...(reasoningEffort ? { reasoningEffort } : {}) }
       );
 
       if (!result.content.trim()) {
@@ -965,7 +998,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       cmView.dispatch({
         effects: effectSetGhost.of({ text: completion, anchorPos }),
       });
-      this.setStatus(`${this.sentences.length} sentences ready — Tab / Esc`);
+      this.setStatus(`${this.sentences.length} sentences ready${statusTag} — Tab / Esc`);
     } catch (err: any) {
       if (err.name === "AbortError") {
         console.log("[DeepSeek] Stream aborted by user.");
@@ -1655,6 +1688,50 @@ class DeepSeekSettingTab extends PluginSettingTab {
           .setValue(this.plugin.settings.systemPrompt)
           .onChange(async (v) => {
             this.plugin.settings.systemPrompt = v;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    // ── Thinking Mode ────────────────────────────────────────────
+    containerEl.createEl("h3", { text: "Thinking Mode" });
+
+    new Setting(containerEl)
+      .setName("Model")
+      .setDesc("DeepSeek model used for thinking completions.")
+      .addText((t) =>
+        t
+          .setPlaceholder("deepseek-v4-pro")
+          .setValue(this.plugin.settings.thinkingModel)
+          .onChange(async (v) => {
+            this.plugin.settings.thinkingModel = v.trim() || "deepseek-v4-pro";
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Max tokens")
+      .setDesc("Maximum tokens per thinking completion.")
+      .addSlider((s) =>
+        s
+          .setLimits(100, 4000, 100)
+          .setValue(this.plugin.settings.thinkingMaxTokens)
+          .setDynamicTooltip()
+          .onChange(async (v) => {
+            this.plugin.settings.thinkingMaxTokens = v;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Reasoning effort")
+      .setDesc("'high' for careful reasoning, 'max' for exhaustive reasoning.")
+      .addDropdown((d) =>
+        d
+          .addOption("high", "high")
+          .addOption("max", "max")
+          .setValue(this.plugin.settings.thinkingReasoningEffort)
+          .onChange(async (v) => {
+            this.plugin.settings.thinkingReasoningEffort = v as "high" | "max";
             await this.plugin.saveSettings();
           })
       );
