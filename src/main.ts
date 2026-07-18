@@ -75,6 +75,8 @@ interface DeepSeekSettings {
   thinkingReasoningEffort: "high" | "max";
   enableAgenticTools: boolean;
   maxToolRounds: number;
+  thinkingMaxCharsPerFullNote: number;
+  thinkingMaxOutgoingDegree1Notes: number;
 }
 
 const DEFAULT_SETTINGS: DeepSeekSettings = {
@@ -103,6 +105,8 @@ const DEFAULT_SETTINGS: DeepSeekSettings = {
   thinkingReasoningEffort: "high",
   enableAgenticTools: true,
   maxToolRounds: 5,
+  thinkingMaxCharsPerFullNote: 8000,
+  thinkingMaxOutgoingDegree1Notes: 50,
 };
 
 // ─────────────────────────────────────────────
@@ -1113,6 +1117,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
 
       const rawTail = strippedDoc.slice(-this.settings.prefixTailChars);
       const tail = rawTail.replace(/[.!?\u2026\s]+$/, "");
+      const researchTail = rawTail;
 
       // OPTIMIZATION: Send the entire document up to the tail. No sliding window.
       const body =
@@ -1128,7 +1133,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         debugNotes,
         scStatus,
         workerTimeMs,
-      } = await this.buildHybridContext(currentFile);
+      } = await this.buildHybridContext(currentFile, thinking);
 
       // Synchronous Buffer Context
       const bufferContextString = this.getBufferContext(
@@ -1162,7 +1167,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         // Phase 1: Agentic research (no prefix, with tools)
         const researchFindings = await this.runToolResearch(
           body,
-          tail,
+          researchTail,
           currentFile.basename,
           degree1IncomingJson,
           degree1OutgoingJson,
@@ -1357,7 +1362,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     return { in_links: Array.from(inLinks), out_links: Array.from(outLinks) };
   }
 
-  private async buildHybridContext(startFile: TFile): Promise<{
+  private async buildHybridContext(startFile: TFile, thinking = false): Promise<{
     degree1IncomingJson: string;
     degree1OutgoingJson: string;
     degree2MetadataJson: string;
@@ -1387,6 +1392,9 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     }[] = [];
     const semanticBridges: any[] = [];
 
+    const noteCharCap = thinking ? this.settings.thinkingMaxCharsPerFullNote : this.settings.maxCharsPerFullNote;
+    const outgoingCap = thinking ? this.settings.thinkingMaxOutgoingDegree1Notes : this.settings.maxOutgoingDegree1Notes;
+
     const n1Files_Incoming: TFile[] = [];
     const n1Files_Outgoing: TFile[] = [];
     const resolvedLinks = this.app.metadataCache.resolvedLinks;
@@ -1411,7 +1419,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
 
     for (const n of incomingN1) {
       const fullText = await this.app.vault.cachedRead(n);
-      const snippet = fullText.slice(0, this.settings.maxCharsPerFullNote);
+      const snippet = fullText.slice(0, noteCharCap);
       const isTruncated = snippet.length < fullText.length;
 
       debugNotes.push({
@@ -1475,12 +1483,12 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     outgoingN1.sort((a, b) => a.basename.localeCompare(b.basename));
     const cappedOutgoing = outgoingN1.slice(
       0,
-      this.settings.maxOutgoingDegree1Notes
+      outgoingCap
     );
 
     for (const n of cappedOutgoing) {
       const fullText = await this.app.vault.cachedRead(n);
-      const snippet = fullText.slice(0, this.settings.maxCharsPerFullNote);
+      const snippet = fullText.slice(0, noteCharCap);
       const isTruncated = snippet.length < fullText.length;
 
       debugNotes.push({
@@ -1585,7 +1593,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         if (!(f instanceof TFile)) continue;
 
         const fullText = await this.app.vault.cachedRead(f);
-        const snippet = fullText.slice(0, this.settings.maxCharsPerFullNote);
+        const snippet = fullText.slice(0, noteCharCap);
         const isTruncated = snippet.length < fullText.length;
         const score = proximityScore.get(path) ?? 0;
 
@@ -1702,7 +1710,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
             const f = this.app.vault.getAbstractFileByPath(r.path);
             if (!(f instanceof TFile)) continue;
             const fullText = await this.app.vault.cachedRead(f);
-            const snippet = fullText.slice(0, this.settings.maxCharsPerFullNote);
+            const snippet = fullText.slice(0, noteCharCap);
             semanticBridges.push({
               type: "full",
               title: f.basename,
@@ -1893,7 +1901,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       return JSON.stringify({ error: `Not a markdown file: ${path}` });
     }
     const fullText = await this.app.vault.cachedRead(file);
-    const maxChars = this.settings.maxCharsPerFullNote;
+    const maxChars = Math.max(this.settings.maxCharsPerFullNote, this.settings.thinkingMaxCharsPerFullNote);
     const snippet = fullText.slice(0, maxChars);
     const truncated = snippet.length < fullText.length;
 
@@ -2003,7 +2011,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
 
   private async runToolResearch(
     body: string,
-    tail: string,
+    researchTail: string,
     basename: string,
     degree1IncomingJson: string,
     degree1OutgoingJson: string,
@@ -2022,7 +2030,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
           this.settings.systemPrompt +
           "\n\nYou have access to tools that can read linked notes and explore the vault graph. " +
           "The user was writing immediately before the cursor:\n<current_tail>" +
-          tail +
+          researchTail +
           "</current_tail>\n\n" +
           "Determine what the completion requires (definition, theorem, proof step, or calculation). " +
           "Gather context via tools and solve any mathematical sub-problems.\n\n" +
@@ -2445,6 +2453,36 @@ class DeepSeekSettingTab extends PluginSettingTab {
           .setDynamicTooltip()
           .onChange(async (v) => {
             this.plugin.settings.maxToolRounds = v;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Thinking max chars per note")
+      .setDesc(
+        "Character cap per note in thinking mode (higher = more context for research)."
+      )
+      .addSlider((s) =>
+        s
+          .setLimits(500, 20000, 500)
+          .setValue(this.plugin.settings.thinkingMaxCharsPerFullNote)
+          .setDynamicTooltip()
+          .onChange(async (v) => {
+            this.plugin.settings.thinkingMaxCharsPerFullNote = v;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Thinking max outgoing N₁ notes")
+      .setDesc("Cap on outgoing degree-1 notes included in thinking mode.")
+      .addSlider((s) =>
+        s
+          .setLimits(1, 100, 1)
+          .setValue(this.plugin.settings.thinkingMaxOutgoingDegree1Notes)
+          .setDynamicTooltip()
+          .onChange(async (v) => {
+            this.plugin.settings.thinkingMaxOutgoingDegree1Notes = v;
             await this.plugin.saveSettings();
           })
       );
