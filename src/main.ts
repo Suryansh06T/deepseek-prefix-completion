@@ -1154,136 +1154,90 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         workerTimeMs,
       };
 
-      const messages = this.buildPrompt(
-        body,
-        tail,
-        degree1IncomingJson,
-        degree1OutgoingJson,
-        degree2MetadataJson,
-        semanticBridgesJson,
-        currentFile.basename,
-        bufferContextString
-      );
       this.setStatus(`streaming from deepseek${statusTag}...`);
 
       let completion: string;
 
       if (thinking && this.settings.enableAgenticTools) {
-        // Agentic tool loop
-        let currentMessages = messages;
-        completion = "";
+        // Phase 1: Agentic research (no prefix, with tools)
+        const researchFindings = await this.runToolResearch(
+          body,
+          currentFile.basename,
+          degree1IncomingJson,
+          degree1OutgoingJson,
+          degree2MetadataJson,
+          semanticBridgesJson,
+          bufferContextString,
+          currentFile,
+          model,
+          maxTokens,
+          reasoningEffort
+        );
 
-        for (let round = 0; round < this.settings.maxToolRounds; round++) {
-          this.setStatus(
-            `researching (${round + 1}/${this.settings.maxToolRounds})${statusTag}…`
-          );
+        // Phase 2: Standard prefix completion with research injected
+        this.setStatus(`generating completion${statusTag}...`);
 
-          const result = await callDeepSeekWithToolsStream(
-            this.settings.apiKey,
-            currentMessages,
-            LINKED_NOTE_TOOLS,
-            maxTokens,
-            this.abortController.signal,
-            round === 0
-              ? (liveText: string) => {
-                  let cleanText = liveText.replace(
-                    /\\\\(?=[a-zA-Z_\[\]{}])/g,
-                    "\\"
-                  );
-                  if (tail && cleanText.startsWith(tail)) {
-                    cleanText = cleanText.slice(tail.length);
-                  } else {
-                    const words = tail.split(/\s+/);
-                    for (
-                      let i = words.length - 1;
-                      i >= 0 && words.slice(i).join(" ").length >= 20;
-                      i--
-                    ) {
-                      const suffix = words.slice(i).join(" ");
-                      if (cleanText.startsWith(suffix)) {
-                        cleanText = cleanText
-                          .slice(suffix.length)
-                          .trimStart();
-                        break;
-                      }
-                    }
-                  }
-                  if (cleanText)
-                    cmView.dispatch({
-                      effects: effectSetGhost.of({
-                        text: cleanText,
-                        anchorPos,
-                      }),
-                    });
+        const researchMessages = this.buildPrompt(
+          body,
+          tail,
+          degree1IncomingJson,
+          degree1OutgoingJson,
+          degree2MetadataJson,
+          semanticBridgesJson,
+          currentFile.basename,
+          bufferContextString,
+          researchFindings ?? undefined
+        );
+
+        const result = await callDeepSeekPrefixCompletionStream(
+          this.settings.apiKey,
+          researchMessages,
+          maxTokens,
+          this.settings.temperature,
+          this.abortController.signal,
+          (liveText: string) => {
+            let cleanText = liveText.replace(
+              /\\\\(?=[a-zA-Z_\[\]{}])/g,
+              "\\"
+            );
+            if (tail && cleanText.startsWith(tail)) {
+              cleanText = cleanText.slice(tail.length);
+            } else {
+              const words = tail.split(/\s+/);
+              for (
+                let i = words.length - 1;
+                i >= 0 && words.slice(i).join(" ").length >= 20;
+                i--
+              ) {
+                const suffix = words.slice(i).join(" ");
+                if (cleanText.startsWith(suffix)) {
+                  cleanText = cleanText.slice(suffix.length).trimStart();
+                  break;
                 }
-              : undefined,
-            { model, ...(reasoningEffort ? { reasoningEffort } : {}) }
-          );
-
-          if (result.toolCalls.length > 0) {
-            const assistantMsg: DeepSeekMessage = {
-              role: "assistant",
-              content: result.content || "",
-              tool_calls: result.toolCalls.map((tc) => ({
-                id: tc.id,
-                type: tc.type,
-                function: {
-                  name: tc.functionName,
-                  arguments: tc.arguments,
-                },
-              })),
-              reasoning_content: result.reasoningContent || undefined,
-            };
-            currentMessages.push(assistantMsg);
-
-            for (const tc of result.toolCalls) {
-              let toolResult: string;
-              try {
-                const args = JSON.parse(tc.arguments);
-                switch (tc.functionName) {
-                  case "list_linked_files":
-                    toolResult = await this.executeListLinkedFiles(
-                      args.path,
-                      args.degree,
-                      args.direction
-                    );
-                    break;
-                  case "read_file":
-                    toolResult = await this.executeReadFile(args.path);
-                    break;
-                  case "get_link_graph":
-                    toolResult = await this.executeGetLinkGraph(
-                      args.path,
-                      args.degree
-                    );
-                    break;
-                  default:
-                    toolResult = JSON.stringify({
-                      error: `Unknown tool: ${tc.functionName}`,
-                    });
-                }
-              } catch (e) {
-                toolResult = JSON.stringify({
-                  error: `Failed to execute ${tc.functionName}: ${(e as Error).message}`,
-                });
               }
-              currentMessages.push({
-                role: "tool",
-                tool_call_id: tc.id,
-                content: toolResult,
+            }
+            if (cleanText)
+              cmView.dispatch({
+                effects: effectSetGhost.of({ text: cleanText, anchorPos }),
               });
-            }
+          },
+          { model, ...(reasoningEffort ? { reasoningEffort } : {}) }
+        );
 
-            if (round === this.settings.maxToolRounds - 1) {
-              completion = result.content || "";
-            }
-          } else {
-            completion = result.content;
-            break;
-          }
-        }
+        completion = result.content;
       } else {
         // Standard flow (no tools)
+        const messages = this.buildPrompt(
+          body,
+          tail,
+          degree1IncomingJson,
+          degree1OutgoingJson,
+          degree2MetadataJson,
+          semanticBridgesJson,
+          currentFile.basename,
+          bufferContextString
+        );
+
         const result = await callDeepSeekPrefixCompletionStream(
           this.settings.apiKey,
           messages,
@@ -2044,6 +1998,123 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     });
   }
 
+  // ── Agentic Research Phase ────────────────────────────────────
+
+  private async runToolResearch(
+    body: string,
+    basename: string,
+    degree1IncomingJson: string,
+    degree1OutgoingJson: string,
+    degree2MetadataJson: string,
+    semanticBridgesJson: string,
+    bufferContextString: string,
+    currentFile: TFile,
+    model: string,
+    maxTokens: number,
+    reasoningEffort?: "high" | "max"
+  ): Promise<string | null> {
+    const researchMessages: DeepSeekMessage[] = [
+      {
+        role: "system",
+        content:
+          this.settings.systemPrompt +
+          "\n\nYou have access to tools that can read linked notes and explore the vault graph. Use them to research the current note's connections before writing.",
+      },
+      {
+        role: "user",
+        content:
+          `${bufferContextString}` +
+          `<context_guide>\n` +
+          `degree_1_incoming: full note content of backlinks — highest priority, emulate their prose style and structure.\n` +
+          `degree_1_outgoing: full note content of outlinks — highest priority, emulate their prose style and structure.\n` +
+          `degree_2_metadata: edge skeletons (in/out link counts only) — structural awareness, not style.\n` +
+          `semantic_bridges: vector-similar notes — use for conceptual depth and ideas, not for tone.\n` +
+          `</context_guide>\n\n` +
+          `<degree_1_incoming>\n${degree1IncomingJson}\n</degree_1_incoming>\n\n` +
+          `<degree_1_outgoing>\n${degree1OutgoingJson}\n</degree_1_outgoing>\n\n` +
+          `<degree_2_metadata>\n${degree2MetadataJson}\n</degree_2_metadata>\n\n` +
+          `<semantic_bridges>\n${semanticBridgesJson}\n</semantic_bridges>\n\n` +
+          `The note you are researching is titled: "${basename}"\n\n` +
+          `<note_body>\n${body}</note_body>\n\n` +
+          `Use the available tools to research linked notes and gather additional context. When you are finished, provide a brief summary of key findings to inform the continuation.`,
+      },
+    ];
+
+    let allFindings = "";
+
+    for (let round = 0; round < this.settings.maxToolRounds; round++) {
+      this.setStatus(
+        `researching (${round + 1}/${this.settings.maxToolRounds}) (thinking)…`
+      );
+
+      const result = await callDeepSeekWithToolsStream(
+        this.settings.apiKey,
+        researchMessages,
+        LINKED_NOTE_TOOLS,
+        maxTokens,
+        this.abortController!.signal,
+        undefined,
+        { model, ...(reasoningEffort ? { reasoningEffort } : {}) }
+      );
+
+      if (result.content) allFindings += result.content + "\n";
+
+      if (result.toolCalls.length === 0) break;
+
+      const assistantMsg: DeepSeekMessage = {
+        role: "assistant",
+        content: result.content || "",
+        tool_calls: result.toolCalls.map((tc) => ({
+          id: tc.id,
+          type: tc.type,
+          function: { name: tc.functionName, arguments: tc.arguments },
+        })),
+        reasoning_content: result.reasoningContent || undefined,
+      };
+      researchMessages.push(assistantMsg);
+
+      for (const tc of result.toolCalls) {
+        let toolResult: string;
+        try {
+          const args = JSON.parse(tc.arguments);
+          switch (tc.functionName) {
+            case "list_linked_files":
+              toolResult = await this.executeListLinkedFiles(
+                args.path,
+                args.degree,
+                args.direction
+              );
+              break;
+            case "read_file":
+              toolResult = await this.executeReadFile(args.path);
+              break;
+            case "get_link_graph":
+              toolResult = await this.executeGetLinkGraph(
+                args.path,
+                args.degree
+              );
+              break;
+            default:
+              toolResult = JSON.stringify({
+                error: `Unknown tool: ${tc.functionName}`,
+              });
+          }
+        } catch (e) {
+          toolResult = JSON.stringify({
+            error: `Failed to execute ${tc.functionName}: ${(e as Error).message}`,
+          });
+        }
+        researchMessages.push({
+          role: "tool",
+          tool_call_id: tc.id,
+          content: toolResult,
+        });
+      }
+    }
+
+    return allFindings.trim() || null;
+  }
+
   // ── Prompt Builder ────────────────────────────────────────────
 
   private buildPrompt(
@@ -2054,8 +2125,13 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     degree2MetadataJson: string,
     semanticBridgesJson: string,
     basename: string,
-    bufferContextString: string
+    bufferContextString: string,
+    researchFindings?: string
   ): DeepSeekMessage[] {
+    const researchBlock = researchFindings
+      ? `<research_findings>\n${researchFindings}\n</research_findings>\n\n`
+      : "";
+
     return [
       {
         role: "system",
@@ -2075,6 +2151,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
           `<degree_1_outgoing>\n${degree1OutgoingJson}\n</degree_1_outgoing>\n\n` +
           `<degree_2_metadata>\n${degree2MetadataJson}\n</degree_2_metadata>\n\n` +
           `<semantic_bridges>\n${semanticBridgesJson}\n</semantic_bridges>\n\n` +
+          `${researchBlock}` +
           `The note you are continuing is titled: "${basename}"\n\n` +
           `<note_body>\n${body}</note_body>`,
       },
