@@ -1162,6 +1162,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         // Phase 1: Agentic research (no prefix, with tools)
         const researchFindings = await this.runToolResearch(
           body,
+          tail,
           currentFile.basename,
           degree1IncomingJson,
           degree1OutgoingJson,
@@ -2002,6 +2003,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
 
   private async runToolResearch(
     body: string,
+    tail: string,
     basename: string,
     degree1IncomingJson: string,
     degree1OutgoingJson: string,
@@ -2018,7 +2020,18 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         role: "system",
         content:
           this.settings.systemPrompt +
-          "\n\nYou have access to tools that can read linked notes and explore the vault graph. Use them to research the current note's connections before writing.",
+          "\n\nYou have access to tools that can read linked notes and explore the vault graph. " +
+          "The user was writing immediately before the cursor:\n<current_tail>" +
+          tail +
+          "</current_tail>\n\n" +
+          "Determine what the completion requires (definition, theorem, proof step, or calculation). " +
+          "Gather context via tools and solve any mathematical sub-problems.\n\n" +
+          "When finished, output your plan as:\n" +
+          "<research_plan>\n" +
+          "  <intent>what is being completed</intent>\n" +
+          "  <computation>pre-solved symbolic or numerical results</computation>\n" +
+          "  <structure>outline of the completion block</structure>\n" +
+          "</research_plan>",
       },
       {
         role: "user",
@@ -2036,7 +2049,8 @@ export default class DeepSeekCompletionPlugin extends Plugin {
           `<semantic_bridges>\n${semanticBridgesJson}\n</semantic_bridges>\n\n` +
           `The note you are researching is titled: "${basename}"\n\n` +
           `<note_body>\n${body}</note_body>\n\n` +
-          `Use the available tools to research linked notes and gather additional context. When you are finished, provide a brief summary of key findings to inform the continuation.`,
+          `Use the available tools to research linked notes and gather additional context. ` +
+          `When finished, output your plan in <research_plan> format.`,
       },
     ];
 
@@ -2057,7 +2071,9 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         { model, ...(reasoningEffort ? { reasoningEffort } : {}) }
       );
 
-      if (result.content) allFindings += result.content + "\n";
+      if (result.toolCalls.length === 0 && result.content) {
+        allFindings = result.content;
+      }
 
       if (result.toolCalls.length === 0) break;
 
@@ -2132,10 +2148,17 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       ? `<research_findings>\n${researchFindings}\n</research_findings>\n\n`
       : "";
 
+    const systemContent = researchFindings
+      ? this.settings.systemPrompt +
+        "\n\nThe <research_findings> block contains a pre-computed research plan. " +
+        "Use <computation> values directly and follow the <structure> outline. " +
+        "Do not re-solve or re-plan — focus on fluent, style-matched writing."
+      : this.settings.systemPrompt;
+
     return [
       {
         role: "system",
-        content: this.settings.systemPrompt,
+        content: systemContent,
       },
       {
         role: "user",
