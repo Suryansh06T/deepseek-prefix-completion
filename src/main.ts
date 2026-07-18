@@ -73,6 +73,8 @@ interface DeepSeekSettings {
   thinkingModel: string;
   thinkingMaxTokens: number;
   thinkingReasoningEffort: "high" | "max";
+  enableAgenticTools: boolean;
+  maxToolRounds: number;
 }
 
 const DEFAULT_SETTINGS: DeepSeekSettings = {
@@ -99,7 +101,99 @@ const DEFAULT_SETTINGS: DeepSeekSettings = {
   thinkingModel: "deepseek-v4-pro",
   thinkingMaxTokens: 400,
   thinkingReasoningEffort: "high",
+  enableAgenticTools: true,
+  maxToolRounds: 5,
 };
+
+// ─────────────────────────────────────────────
+// Tool Definitions (Agentic Thinking Mode)
+// ─────────────────────────────────────────────
+
+interface AccumulatedToolCall {
+  index: number;
+  id: string;
+  type: string;
+  functionName: string;
+  arguments: string;
+}
+
+const LINKED_NOTE_TOOLS = [
+  {
+    type: "function",
+    function: {
+      name: "list_linked_files",
+      description:
+        "List markdown files linked from or to a vault note. Returns filenames with their paths.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: {
+            type: "string",
+            description:
+              "Vault path of the note (e.g. 'folder/note.md').",
+          },
+          degree: {
+            type: "integer",
+            enum: [1, 2, 3],
+            description:
+              "Link distance: 1 = directly linked, 2 = linked from linked notes, 3 = three hops.",
+          },
+          direction: {
+            type: "string",
+            enum: ["incoming", "outgoing", "both"],
+            description:
+              "Which link direction to follow.",
+          },
+        },
+        required: ["path", "degree", "direction"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "read_file",
+      description:
+        "Read the content of a vault markdown file. Content is capped at 3000 characters.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: {
+            type: "string",
+            description: "Vault path of the file to read.",
+          },
+        },
+        required: ["path"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "get_link_graph",
+      description:
+        "Get the incoming/outgoing link metadata (degree, link counts) for a note at a given traversal depth. Lighter than reading full files.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: {
+            type: "string",
+            description: "Vault path of the note.",
+          },
+          degree: {
+            type: "integer",
+            enum: [1, 2, 3],
+            description: "Depth of link traversal.",
+          },
+        },
+        required: ["path", "degree"],
+        additionalProperties: false,
+      },
+    },
+  },
+];
 
 // ─────────────────────────────────────────────
 // Diagnostic Modal
@@ -546,9 +640,12 @@ class SemanticSearchView extends ItemView {
 // ─────────────────────────────────────────────
 
 interface DeepSeekMessage {
-  role: "user" | "assistant" | "system";
+  role: "user" | "assistant" | "system" | "tool";
   content: string;
   prefix?: boolean;
+  tool_calls?: any[];
+  reasoning_content?: string;
+  tool_call_id?: string;
 }
 
 async function callDeepSeekPrefixCompletionStream(
@@ -635,6 +732,128 @@ async function callDeepSeekPrefixCompletionStream(
     rawResponse: `Tokens: ${promptTokens} Prompt / ${completionTokens} Completion`,
     promptTokens,
     completionTokens,
+  };
+}
+
+// ── Streaming Engine with Tool Call support ─────────────────────
+
+interface ToolCallResult {
+  content: string;
+  toolCalls: AccumulatedToolCall[];
+  finishReason: string;
+  rawResponse: string;
+  reasoningContent: string;
+}
+
+async function callDeepSeekWithToolsStream(
+  apiKey: string,
+  messages: DeepSeekMessage[],
+  tools: any[],
+  maxTokens: number,
+  signal: AbortSignal,
+  onChunk?: (text: string) => void,
+  options?: {
+    model?: string;
+    reasoningEffort?: "high" | "max";
+  }
+): Promise<ToolCallResult> {
+  const payload: Record<string, any> = {
+    model: options?.model ?? "deepseek-chat",
+    messages,
+    max_tokens: maxTokens,
+    tools,
+    stream: true,
+    stream_options: { include_usage: true },
+  };
+  if (options?.reasoningEffort) {
+    payload.reasoning_effort = options.reasoningEffort;
+    payload.extra_body = { thinking: { type: "enabled" } };
+  }
+
+  const res = await fetch("https://api.deepseek.com/beta/chat/completions", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify(payload),
+    signal,
+  });
+
+  if (!res.ok) throw new Error(`DeepSeek API ${res.status}: ${await res.text()}`);
+
+  const reader = res.body?.getReader();
+  const decoder = new TextDecoder("utf-8");
+  if (!reader) throw new Error("No readable stream available.");
+
+  let fullContent = "";
+  let reasoningContent = "";
+  let buffer = "";
+  let finishReason = "unknown";
+  let promptTokens = 0;
+  let completionTokens = 0;
+  const toolCallMap = new Map<number, AccumulatedToolCall>();
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() || "";
+
+    for (const line of lines) {
+      if (line.trim().startsWith("data: ")) {
+        const dataStr = line.trim().slice(6);
+        if (dataStr === "[DONE]") continue;
+        try {
+          const parsed = JSON.parse(dataStr);
+          if (parsed.choices && parsed.choices[0]) {
+            const delta = parsed.choices[0].delta || {};
+            if (delta.content) {
+              fullContent += delta.content;
+              if (onChunk) onChunk(fullContent);
+            }
+            if (delta.reasoning_content) {
+              reasoningContent += delta.reasoning_content;
+            }
+            if (delta.tool_calls) {
+              for (const tc of delta.tool_calls) {
+                let existing = toolCallMap.get(tc.index);
+                if (!existing) {
+                  existing = {
+                    index: tc.index,
+                    id: tc.id || "",
+                    type: tc.type || "function",
+                    functionName: "",
+                    arguments: "",
+                  };
+                  toolCallMap.set(tc.index, existing);
+                }
+                if (tc.id) existing.id = tc.id;
+                if (tc.function?.name) existing.functionName = tc.function.name;
+                if (tc.function?.arguments) existing.arguments += tc.function.arguments;
+              }
+            }
+            if (parsed.choices[0].finish_reason)
+              finishReason = parsed.choices[0].finish_reason;
+          }
+          if (parsed.usage) {
+            promptTokens = parsed.usage.prompt_tokens;
+            completionTokens = parsed.usage.completion_tokens;
+          }
+        } catch (e) {}
+      }
+    }
+  }
+
+  const toolCalls = [...toolCallMap.values()].filter((tc) => tc.id);
+
+  return {
+    content: fullContent,
+    toolCalls,
+    finishReason,
+    rawResponse: `Tokens: ${promptTokens} Prompt / ${completionTokens} Completion`,
+    reasoningContent,
   };
 }
 
@@ -947,52 +1166,173 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       );
       this.setStatus(`streaming from deepseek${statusTag}...`);
 
-      const result = await callDeepSeekPrefixCompletionStream(
-        this.settings.apiKey,
-        messages,
-        maxTokens,
-        this.settings.temperature,
-        this.abortController.signal,
-        (liveText: string) => {
-          let cleanText = liveText.replace(/\\\\(?=[a-zA-Z_\[\]{}])/g, "\\");
-          if (tail && cleanText.startsWith(tail)) {
-            cleanText = cleanText.slice(tail.length);
+      let completion: string;
+
+      if (thinking && this.settings.enableAgenticTools) {
+        // Agentic tool loop
+        let currentMessages = messages;
+        completion = "";
+
+        for (let round = 0; round < this.settings.maxToolRounds; round++) {
+          this.setStatus(
+            `researching (${round + 1}/${this.settings.maxToolRounds})${statusTag}…`
+          );
+
+          const result = await callDeepSeekWithToolsStream(
+            this.settings.apiKey,
+            currentMessages,
+            LINKED_NOTE_TOOLS,
+            maxTokens,
+            this.abortController.signal,
+            round === 0
+              ? (liveText: string) => {
+                  let cleanText = liveText.replace(
+                    /\\\\(?=[a-zA-Z_\[\]{}])/g,
+                    "\\"
+                  );
+                  if (tail && cleanText.startsWith(tail)) {
+                    cleanText = cleanText.slice(tail.length);
+                  } else {
+                    const words = tail.split(/\s+/);
+                    for (
+                      let i = words.length - 1;
+                      i >= 0 && words.slice(i).join(" ").length >= 20;
+                      i--
+                    ) {
+                      const suffix = words.slice(i).join(" ");
+                      if (cleanText.startsWith(suffix)) {
+                        cleanText = cleanText
+                          .slice(suffix.length)
+                          .trimStart();
+                        break;
+                      }
+                    }
+                  }
+                  if (cleanText)
+                    cmView.dispatch({
+                      effects: effectSetGhost.of({
+                        text: cleanText,
+                        anchorPos,
+                      }),
+                    });
+                }
+              : undefined,
+            { model, ...(reasoningEffort ? { reasoningEffort } : {}) }
+          );
+
+          if (result.toolCalls.length > 0) {
+            const assistantMsg: DeepSeekMessage = {
+              role: "assistant",
+              content: result.content || "",
+              tool_calls: result.toolCalls.map((tc) => ({
+                id: tc.id,
+                type: tc.type,
+                function: {
+                  name: tc.functionName,
+                  arguments: tc.arguments,
+                },
+              })),
+              reasoning_content: result.reasoningContent || undefined,
+            };
+            currentMessages.push(assistantMsg);
+
+            for (const tc of result.toolCalls) {
+              let toolResult: string;
+              try {
+                const args = JSON.parse(tc.arguments);
+                switch (tc.functionName) {
+                  case "list_linked_files":
+                    toolResult = await this.executeListLinkedFiles(
+                      args.path,
+                      args.degree,
+                      args.direction
+                    );
+                    break;
+                  case "read_file":
+                    toolResult = await this.executeReadFile(args.path);
+                    break;
+                  case "get_link_graph":
+                    toolResult = await this.executeGetLinkGraph(
+                      args.path,
+                      args.degree
+                    );
+                    break;
+                  default:
+                    toolResult = JSON.stringify({
+                      error: `Unknown tool: ${tc.functionName}`,
+                    });
+                }
+              } catch (e) {
+                toolResult = JSON.stringify({
+                  error: `Failed to execute ${tc.functionName}: ${(e as Error).message}`,
+                });
+              }
+              currentMessages.push({
+                role: "tool",
+                tool_call_id: tc.id,
+                content: toolResult,
+              });
+            }
+
+            if (round === this.settings.maxToolRounds - 1) {
+              completion = result.content || "";
+            }
           } else {
-            const words = tail.split(/\s+/);
-            for (
-              let i = words.length - 1;
-              i >= 0 && words.slice(i).join(" ").length >= 20;
-              i--
-            ) {
-              const suffix = words.slice(i).join(" ");
-              if (cleanText.startsWith(suffix)) {
-                cleanText = cleanText.slice(suffix.length).trimStart();
-                break;
+            completion = result.content;
+            break;
+          }
+        }
+      } else {
+        // Standard flow (no tools)
+        const result = await callDeepSeekPrefixCompletionStream(
+          this.settings.apiKey,
+          messages,
+          maxTokens,
+          this.settings.temperature,
+          this.abortController.signal,
+          (liveText: string) => {
+            let cleanText = liveText.replace(
+              /\\\\(?=[a-zA-Z_\[\]{}])/g,
+              "\\"
+            );
+            if (tail && cleanText.startsWith(tail)) {
+              cleanText = cleanText.slice(tail.length);
+            } else {
+              const words = tail.split(/\s+/);
+              for (
+                let i = words.length - 1;
+                i >= 0 && words.slice(i).join(" ").length >= 20;
+                i--
+              ) {
+                const suffix = words.slice(i).join(" ");
+                if (cleanText.startsWith(suffix)) {
+                  cleanText = cleanText.slice(suffix.length).trimStart();
+                  break;
+                }
               }
             }
-          }
-          if (cleanText)
-            cmView.dispatch({
-              effects: effectSetGhost.of({ text: cleanText, anchorPos }),
-            });
-        },
-        { model, ...(reasoningEffort ? { reasoningEffort } : {}) }
-      );
+            if (cleanText)
+              cmView.dispatch({
+                effects: effectSetGhost.of({ text: cleanText, anchorPos }),
+              });
+          },
+          { model, ...(reasoningEffort ? { reasoningEffort } : {}) }
+        );
 
-      if (!result.content.trim()) {
+        completion = result.content;
+      }
+
+      if (!completion.trim()) {
         this.setStatus("empty response — see diagnostic", 6000);
         new DiagnosticModal(
           this.app,
-          result.finishReason,
-          result.rawResponse
+          "stop",
+          "No content generated."
         ).open();
         return;
       }
 
-      let completion = result.content.replace(
-        /\\\\(?=[a-zA-Z_\[\]{}])/g,
-        "\\"
-      );
+      completion = completion.replace(/\\\\(?=[a-zA-Z_\[\]{}])/g, "\\");
       if (tail && completion.startsWith(tail)) {
         completion = completion.slice(tail.length);
       } else {
@@ -1490,6 +1830,220 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     return this.settings.backendPort;
   }
 
+  // ── Agentic Tool Executors ────────────────────────────────────
+
+  private async executeListLinkedFiles(
+    path: string,
+    degree: number,
+    direction: string
+  ): Promise<string> {
+    const file =
+      this.app.vault.getAbstractFileByPath(path);
+    if (!(file instanceof TFile)) {
+      return JSON.stringify({ error: `File not found: ${path}` });
+    }
+
+    const visited = new Set<string>([file.path]);
+    const results: { path: string; basename: string; depth: number }[] = [];
+
+    // BFS up to degree
+    let currentLayer = [file];
+    for (let d = 1; d <= degree; d++) {
+      const nextLayer: TFile[] = [];
+      for (const f of currentLayer) {
+        const cache = this.app.metadataCache.getFileCache(f);
+        const resolved = this.app.metadataCache.resolvedLinks;
+
+        const outgoing: TFile[] = [];
+        const incoming: TFile[] = [];
+
+        if (direction === "outgoing" || direction === "both") {
+          for (const link of [
+            ...(cache?.links ?? []),
+            ...(cache?.embeds ?? []),
+          ]) {
+            const dest = this.app.metadataCache.getFirstLinkpathDest(
+              link.link,
+              f.path
+            );
+            if (
+              dest instanceof TFile &&
+              dest.extension === "md" &&
+              !visited.has(dest.path)
+            ) {
+              outgoing.push(dest);
+              visited.add(dest.path);
+            }
+          }
+        }
+
+        if (direction === "incoming" || direction === "both") {
+          for (const [srcPath, targets] of Object.entries(resolved)) {
+            if (targets[f.path]) {
+              const srcFile =
+                this.app.vault.getAbstractFileByPath(srcPath);
+              if (
+                srcFile instanceof TFile &&
+                srcFile.extension === "md" &&
+                !visited.has(srcFile.path)
+              ) {
+                incoming.push(srcFile);
+                visited.add(srcFile.path);
+              }
+            }
+          }
+        }
+
+        for (const n of [...outgoing, ...incoming]) {
+          results.push({ path: n.path, basename: n.basename, depth: d });
+          nextLayer.push(n);
+        }
+      }
+      currentLayer = nextLayer;
+    }
+
+    if (results.length === 0) {
+      return JSON.stringify({
+        message: `No linked files found at degree ${degree} (${direction}) for "${file.basename}".`,
+      });
+    }
+
+    // Group by depth
+    const byDepth: Record<number, { path: string; basename: string }[]> = {};
+    for (const r of results) {
+      if (!byDepth[r.depth]) byDepth[r.depth] = [];
+      byDepth[r.depth].push({ path: r.path, basename: r.basename });
+    }
+
+    return JSON.stringify({
+      source: file.basename,
+      total: results.length,
+      degrees: Object.entries(byDepth)
+        .sort(([a], [b]) => Number(a) - Number(b))
+        .map(([depth, files]) => ({
+          degree: Number(depth),
+          direction,
+          count: files.length,
+          files,
+        })),
+    });
+  }
+
+  private async executeReadFile(path: string): Promise<string> {
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (!(file instanceof TFile)) {
+      return JSON.stringify({ error: `File not found: ${path}` });
+    }
+    if (file.extension !== "md") {
+      return JSON.stringify({ error: `Not a markdown file: ${path}` });
+    }
+    const fullText = await this.app.vault.cachedRead(file);
+    const maxChars = this.settings.maxCharsPerFullNote;
+    const snippet = fullText.slice(0, maxChars);
+    const truncated = snippet.length < fullText.length;
+
+    return JSON.stringify({
+      path: file.path,
+      basename: file.basename,
+      char_count: snippet.length,
+      truncated,
+      content: snippet,
+    });
+  }
+
+  private async executeGetLinkGraph(
+    path: string,
+    degree: number
+  ): Promise<string> {
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (!(file instanceof TFile)) {
+      return JSON.stringify({ error: `File not found: ${path}` });
+    }
+
+    const visited = new Set<string>([file.path]);
+    const resolved = this.app.metadataCache.resolvedLinks;
+    const nodes: {
+      path: string;
+      basename: string;
+      depth: number;
+      in_degree: number;
+      out_degree: number;
+    }[] = [];
+
+    let currentLayer = [file];
+    for (let d = 1; d <= degree; d++) {
+      const nextLayer: TFile[] = [];
+      for (const f of currentLayer) {
+        const cache = this.app.metadataCache.getFileCache(f);
+        const outLinks = [
+          ...(cache?.links ?? []),
+          ...(cache?.embeds ?? []),
+        ];
+        let outCount = 0;
+        let inCount = 0;
+
+        for (const link of outLinks) {
+          const dest = this.app.metadataCache.getFirstLinkpathDest(
+            link.link,
+            f.path
+          );
+          if (dest instanceof TFile && dest.extension === "md") {
+            outCount++;
+            if (!visited.has(dest.path)) {
+              visited.add(dest.path);
+              nextLayer.push(dest);
+            }
+          }
+        }
+
+        for (const [srcPath, targets] of Object.entries(resolved)) {
+          if (targets[f.path]) {
+            inCount++;
+            const srcFile =
+              this.app.vault.getAbstractFileByPath(srcPath);
+            if (
+              srcFile instanceof TFile &&
+              srcFile.extension === "md" &&
+              !visited.has(srcFile.path)
+            ) {
+              visited.add(srcFile.path);
+              nextLayer.push(srcFile);
+            }
+          }
+        }
+
+        nodes.push({
+          path: f.path,
+          basename: f.basename,
+          depth: d,
+          in_degree: inCount,
+          out_degree: outCount,
+        });
+      }
+      currentLayer = nextLayer;
+    }
+
+    // Also add the root file's own edge count
+    const rootCache = this.app.metadataCache.getFileCache(file);
+    const rootOutLinks = [
+      ...(rootCache?.links ?? []),
+      ...(rootCache?.embeds ?? []),
+    ];
+    let rootInCount = 0;
+    for (const [srcPath, targets] of Object.entries(resolved)) {
+      if (targets[file.path]) rootInCount++;
+    }
+
+    return JSON.stringify({
+      source: file.basename,
+      source_in_degree: rootInCount,
+      source_out_degree: rootOutLinks.length,
+      degree,
+      nodes,
+      total_nodes: nodes.length,
+    });
+  }
+
   // ── Prompt Builder ────────────────────────────────────────────
 
   private buildPrompt(
@@ -1761,6 +2315,36 @@ class DeepSeekSettingTab extends PluginSettingTab {
           .setValue(this.plugin.settings.thinkingReasoningEffort)
           .onChange(async (v) => {
             this.plugin.settings.thinkingReasoningEffort = v as "high" | "max";
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Enable agentic tools")
+      .setDesc(
+        "Let the model request additional context via tool calls (list files, read notes, explore links) before generating the completion."
+      )
+      .addToggle((t) =>
+        t
+          .setValue(this.plugin.settings.enableAgenticTools)
+          .onChange(async (v) => {
+            this.plugin.settings.enableAgenticTools = v;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Max tool rounds")
+      .setDesc(
+        "How many rounds of tool-calling the model may perform before generating the completion."
+      )
+      .addSlider((s) =>
+        s
+          .setLimits(1, 10, 1)
+          .setValue(this.plugin.settings.maxToolRounds)
+          .setDynamicTooltip()
+          .onChange(async (v) => {
+            this.plugin.settings.maxToolRounds = v;
             await this.plugin.saveSettings();
           })
       );
