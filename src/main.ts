@@ -901,8 +901,15 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         trailingSpace;
 
       // Build Context
-      const { contextJson, debugNotes, scStatus, workerTimeMs } =
-        await this.buildHybridContext(currentFile);
+      const {
+        degree1IncomingJson,
+        degree1OutgoingJson,
+        degree2MetadataJson,
+        semanticBridgesJson,
+        debugNotes,
+        scStatus,
+        workerTimeMs,
+      } = await this.buildHybridContext(currentFile);
 
       // Synchronous Buffer Context
       const bufferContextString = this.getBufferContext(
@@ -910,12 +917,19 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         debugNotes
       );
 
+      const totalPayloadChars =
+        degree1IncomingJson.length +
+        degree1OutgoingJson.length +
+        degree2MetadataJson.length +
+        semanticBridgesJson.length +
+        bufferContextString.length;
+
       this.lastContextDebug = {
         timestamp: new Date().toLocaleTimeString(),
         currentFile: currentFile.path,
         docTotal: fullDoc.length,
         tailChars: tail.length,
-        payloadChars: contextJson.length + bufferContextString.length,
+        payloadChars: totalPayloadChars,
         contextNotes: debugNotes,
         scStatus,
         workerTimeMs,
@@ -924,7 +938,10 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       const messages = this.buildPrompt(
         body,
         tail,
-        contextJson,
+        degree1IncomingJson,
+        degree1OutgoingJson,
+        degree2MetadataJson,
+        semanticBridgesJson,
         currentFile.basename,
         bufferContextString
       );
@@ -1046,7 +1063,10 @@ export default class DeepSeekCompletionPlugin extends Plugin {
   }
 
   private async buildHybridContext(startFile: TFile): Promise<{
-    contextJson: string;
+    degree1IncomingJson: string;
+    degree1OutgoingJson: string;
+    degree2MetadataJson: string;
+    semanticBridgesJson: string;
     debugNotes: ContextNoteInfo[];
     scStatus: string;
     workerTimeMs: number;
@@ -1054,30 +1074,23 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     const debugNotes: ContextNoteInfo[] = [];
     const includedPaths = new Set<string>([startFile.path]);
 
-    const contextData = {
-      _meta: {
-        current_note: startFile.basename,
-        instruction:
-          "Use the semantic bridges for conceptual ideas, but strictly emulate the structural/prose style seen in the degree_1 full texts.",
-      },
-      degree_1_incoming_full: [] as {
-        title: string;
-        content: string;
-        is_truncated: boolean;
-      }[],
-      degree_1_outgoing_full: [] as {
-        title: string;
-        content: string;
-        is_truncated: boolean;
-      }[],
-      degree_2_network_metadata: [] as {
-        title: string;
-        content_status: string;
-        in_links: string[];
-        out_links: string[];
-      }[],
-      semantic_bridges: [] as any[],
-    };
+    const degree1Incoming: {
+      title: string;
+      content: string;
+      is_truncated: boolean;
+    }[] = [];
+    const degree1Outgoing: {
+      title: string;
+      content: string;
+      is_truncated: boolean;
+    }[] = [];
+    const degree2Metadata: {
+      title: string;
+      content_status: string;
+      in_links: string[];
+      out_links: string[];
+    }[] = [];
+    const semanticBridges: any[] = [];
 
     const n1Files_Incoming: TFile[] = [];
     const n1Files_Outgoing: TFile[] = [];
@@ -1116,7 +1129,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         truncated: isTruncated,
         edgeMetadataIncluded: false,
       });
-      contextData.degree_1_incoming_full.push({
+      degree1Incoming.push({
         title: n.basename,
         content: snippet,
         is_truncated: isTruncated,
@@ -1185,7 +1198,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         truncated: isTruncated,
         edgeMetadataIncluded: false,
       });
-      contextData.degree_1_outgoing_full.push({
+      degree1Outgoing.push({
         title: n.basename,
         content: snippet,
         is_truncated: isTruncated,
@@ -1281,8 +1294,8 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         const isTruncated = snippet.length < fullText.length;
         const score = proximityScore.get(path) ?? 0;
 
-        // Slot into degree_1_outgoing_full so the style instruction applies
-        contextData.degree_1_outgoing_full.push({
+        // Slot into degree_1_outgoing so the style instruction applies
+        degree1Outgoing.push({
           title: f.basename,
           content: snippet,
           is_truncated: isTruncated,
@@ -1361,7 +1374,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         truncated: true,
         edgeMetadataIncluded: true,
       });
-      contextData.degree_2_network_metadata.push({
+      degree2Metadata.push({
         title: f.basename,
         content_status: "metadata_only",
         in_links: edges.in_links,
@@ -1395,7 +1408,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
             if (!(f instanceof TFile)) continue;
             const fullText = await this.app.vault.cachedRead(f);
             const snippet = fullText.slice(0, this.settings.maxCharsPerFullNote);
-            contextData.semantic_bridges.push({
+            semanticBridges.push({
               type: "full",
               title: f.basename,
               score: r.score,
@@ -1433,7 +1446,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
             if (includedPaths.has(r.path)) continue;
             const f = this.app.vault.getAbstractFileByPath(r.path);
             if (!(f instanceof TFile)) continue;
-            contextData.semantic_bridges.push({
+            semanticBridges.push({
               type: "chunk",
               title: f.basename,
               score: r.score,
@@ -1462,7 +1475,10 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     }
 
     return {
-      contextJson: JSON.stringify(contextData, null, 2),
+      degree1IncomingJson: JSON.stringify(degree1Incoming),
+      degree1OutgoingJson: JSON.stringify(degree1Outgoing),
+      degree2MetadataJson: JSON.stringify(degree2Metadata),
+      semanticBridgesJson: JSON.stringify(semanticBridges),
       debugNotes,
       scStatus,
       workerTimeMs,
@@ -1479,7 +1495,10 @@ export default class DeepSeekCompletionPlugin extends Plugin {
   private buildPrompt(
     body: string,
     tail: string,
-    contextJson: string,
+    degree1IncomingJson: string,
+    degree1OutgoingJson: string,
+    degree2MetadataJson: string,
+    semanticBridgesJson: string,
     basename: string,
     bufferContextString: string
   ): DeepSeekMessage[] {
@@ -1491,7 +1510,17 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       {
         role: "user",
         content:
-          `${bufferContextString}<knowledge_graph>\n${contextJson}\n</knowledge_graph>\n\n` +
+          `${bufferContextString}` +
+          `<context_guide>\n` +
+          `degree_1_incoming: full note content of backlinks — highest priority, emulate their prose style and structure.\n` +
+          `degree_1_outgoing: full note content of outlinks — highest priority, emulate their prose style and structure.\n` +
+          `degree_2_metadata: edge skeletons (in/out link counts only) — structural awareness, not style.\n` +
+          `semantic_bridges: vector-similar notes — use for conceptual depth and ideas, not for tone.\n` +
+          `</context_guide>\n\n` +
+          `<degree_1_incoming>\n${degree1IncomingJson}\n</degree_1_incoming>\n\n` +
+          `<degree_1_outgoing>\n${degree1OutgoingJson}\n</degree_1_outgoing>\n\n` +
+          `<degree_2_metadata>\n${degree2MetadataJson}\n</degree_2_metadata>\n\n` +
+          `<semantic_bridges>\n${semanticBridgesJson}\n</semantic_bridges>\n\n` +
           `The note you are continuing is titled: "${basename}"\n\n` +
           `<note_body>\n${body}</note_body>`,
       },
