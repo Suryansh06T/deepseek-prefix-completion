@@ -69,6 +69,9 @@ interface DeepSeekSettings {
   showSimilarityScore: boolean;
   backendPort: number;
 
+  // Model selection
+  completionModel: string;
+
   // Thinking Mode
   thinkingModel: string;
   thinkingMaxTokens: number;
@@ -100,7 +103,8 @@ const DEFAULT_SETTINGS: DeepSeekSettings = {
   showSimilarityScore: true,
   backendPort: 8000,
 
-  thinkingModel: "deepseek-v4-pro",
+  completionModel: "deepseek-chat",
+  thinkingModel: "deepseek-v4-flash",
   thinkingMaxTokens: 400,
   thinkingReasoningEffort: "high",
   enableAgenticTools: true,
@@ -694,6 +698,7 @@ async function callDeepSeekPrefixCompletionStream(
   if (!reader) throw new Error("No readable stream available.");
 
   let fullContent = "";
+  let reasoningContent = "";
   let buffer = "";
   let finishReason = "unknown";
   let promptTokens = 0;
@@ -713,10 +718,13 @@ async function callDeepSeekPrefixCompletionStream(
         try {
           const parsed = JSON.parse(dataStr);
           if (parsed.choices && parsed.choices[0]) {
-            const delta = parsed.choices[0].delta?.content || "";
-            if (delta) {
-              fullContent += delta;
+            const delta = parsed.choices[0].delta || {};
+            if (delta.content) {
+              fullContent += delta.content;
               onChunk(fullContent);
+            }
+            if (delta.reasoning_content) {
+              reasoningContent += delta.reasoning_content;
             }
             if (parsed.choices[0].finish_reason)
               finishReason = parsed.choices[0].finish_reason;
@@ -732,8 +740,9 @@ async function callDeepSeekPrefixCompletionStream(
 
   return {
     content: fullContent,
+    reasoningContent,
     finishReason,
-    rawResponse: `Tokens: ${promptTokens} Prompt / ${completionTokens} Completion`,
+    rawResponse: `Tokens: ${promptTokens} Prompt / ${completionTokens} Completion (reasoning ~${Math.round(reasoningContent.length / 4)} est.)`,
     promptTokens,
     completionTokens,
   };
@@ -916,7 +925,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
 
     this.addCommand({
       id: "deepseek-trigger-thinking-completion",
-      name: "Trigger DeepSeek thinking completion (V4 Pro)",
+      name: "Trigger DeepSeek thinking completion",
       hotkeys: [{ modifiers: ["Alt", "Shift"], key: " " }],
       editorCallback: (editor: Editor, view: MarkdownView) => {
         this.triggerCompletion(editor, view, "thinking");
@@ -1092,7 +1101,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     }
 
     const thinking = mode === "thinking";
-    const model = thinking ? this.settings.thinkingModel : "deepseek-chat";
+    const model = thinking ? this.settings.thinkingModel : this.settings.completionModel;
     const maxTokens = thinking ? this.settings.thinkingMaxTokens : this.settings.maxTokens;
     const reasoningEffort = thinking ? this.settings.thinkingReasoningEffort : undefined;
     const statusTag = thinking ? " (thinking)" : "";
@@ -1231,6 +1240,15 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         );
 
         completion = result.content;
+        if (thinking && result.completionTokens > 0 && completion.trim().length < 100) {
+          const pct = Math.round((result.completionTokens / this.settings.thinkingMaxTokens) * 100);
+          if (pct > 70) {
+            this.setStatus(
+              `thinking choked: ${pct}% budget used (${result.completionTokens}/${this.settings.thinkingMaxTokens}) — raise maxTokens`,
+              12000
+            );
+          }
+        }
       } else {
         // Standard flow (no tools)
         const messages = this.buildPrompt(
@@ -1280,6 +1298,15 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         );
 
         completion = result.content;
+        if (thinking && result.completionTokens > 0 && completion.trim().length < 100) {
+          const pct = Math.round((result.completionTokens / this.settings.thinkingMaxTokens) * 100);
+          if (pct > 70) {
+            this.setStatus(
+              `thinking choked: ${pct}% budget used (${result.completionTokens}/${this.settings.thinkingMaxTokens}) — raise maxTokens`,
+              12000
+            );
+          }
+        }
       }
 
       if (!completion.trim()) {
@@ -2328,6 +2355,21 @@ class DeepSeekSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
+      .setName("Model")
+      .setDesc("DeepSeek model used for prefix completions.")
+      .addDropdown((d) =>
+        d
+          .addOption("deepseek-chat", "deepseek-chat")
+          .addOption("deepseek-v4-flash", "deepseek-v4-flash")
+          .addOption("deepseek-v4-pro", "deepseek-v4-pro")
+          .setValue(this.plugin.settings.completionModel)
+          .onChange(async (v) => {
+            this.plugin.settings.completionModel = v;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
       .setName("Max tokens")
       .setDesc("Maximum tokens per completion.")
       .addSlider((s) =>
@@ -2389,12 +2431,13 @@ class DeepSeekSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Model")
       .setDesc("DeepSeek model used for thinking completions.")
-      .addText((t) =>
-        t
-          .setPlaceholder("deepseek-v4-pro")
+      .addDropdown((d) =>
+        d
+          .addOption("deepseek-v4-flash", "deepseek-v4-flash")
+          .addOption("deepseek-v4-pro", "deepseek-v4-pro")
           .setValue(this.plugin.settings.thinkingModel)
           .onChange(async (v) => {
-            this.plugin.settings.thinkingModel = v.trim() || "deepseek-v4-pro";
+            this.plugin.settings.thinkingModel = v;
             await this.plugin.saveSettings();
           })
       );
