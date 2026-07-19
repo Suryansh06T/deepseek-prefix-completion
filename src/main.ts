@@ -572,7 +572,7 @@ class SemanticSearchView extends ItemView {
   async fetchAndRender(listContainer: HTMLElement) {
     if (!this.currentFile) return;
     try {
-      const res = await fetch(
+      const res = await fetchWithTimeout(
         `http://127.0.0.1:${this.plugin.settings.backendPort}/search?path=${encodeURIComponent(
           this.currentFile.path
         )}&top_k=${this.plugin.settings.sidebarResultsLimit}`
@@ -868,6 +868,17 @@ async function callDeepSeekWithToolsStream(
     rawResponse: `Tokens: ${promptTokens} Prompt / ${completionTokens} Completion`,
     reasoningContent,
   };
+}
+
+async function fetchWithTimeout(url: string, timeoutMs = 4000): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    return res;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function splitSentences(text: string): string[] {
@@ -1724,7 +1735,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       const t0 = performance.now();
       try {
         // Full-note semantic hits
-        const fullRes = await fetch(
+        const fullRes = await fetchWithTimeout(
           `http://127.0.0.1:${this.plugin_backendPort()}/search?path=${encodeURIComponent(
             startFile.path
           )}&top_k=${this.settings.semanticTopNFull}&mode=full`
@@ -1761,7 +1772,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         }
 
         // Chunk-level semantic hits
-        const chunkRes = await fetch(
+        const chunkRes = await fetchWithTimeout(
           `http://127.0.0.1:${this.plugin_backendPort()}/search?path=${encodeURIComponent(
             startFile.path
           )}&top_k=${this.settings.semanticTopNChunks}&mode=chunk`
