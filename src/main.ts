@@ -42,6 +42,8 @@ import {
   Transaction,
 } from "@codemirror/state";
 
+import { HarnessEngine } from "./harness";
+
 // ─────────────────────────────────────────────
 // Settings
 // ─────────────────────────────────────────────
@@ -80,6 +82,15 @@ interface DeepSeekSettings {
   maxToolRounds: number;
   thinkingMaxCharsPerFullNote: number;
   thinkingMaxOutgoingDegree1Notes: number;
+
+  // Harness Mode
+  harnessModel: string;
+  harnessMaxTokens: number;
+  harnessResearchCharBudget: number;
+  harnessSearchTopK: number;
+  harnessReadPreviewChars: number;
+  harnessEnableSemantic: boolean;
+  harnessMaxToolRounds: number;
 }
 
 const DEFAULT_SETTINGS: DeepSeekSettings = {
@@ -111,6 +122,14 @@ const DEFAULT_SETTINGS: DeepSeekSettings = {
   maxToolRounds: 5,
   thinkingMaxCharsPerFullNote: 8000,
   thinkingMaxOutgoingDegree1Notes: 50,
+
+  harnessModel: "deepseek-v4-flash",
+  harnessMaxTokens: 3000,
+  harnessResearchCharBudget: 40000,
+  harnessSearchTopK: 10,
+  harnessReadPreviewChars: 2500,
+  harnessEnableSemantic: true,
+  harnessMaxToolRounds: 10,
 };
 
 // ─────────────────────────────────────────────
@@ -203,6 +222,100 @@ const LINKED_NOTE_TOOLS = [
   },
 ];
 
+// read_file tool gains paging params for harness mode.
+const HARNESS_READ_FILE_TOOL = {
+  type: "function",
+  function: {
+    name: "read_file",
+    description:
+      "Read a vault markdown file. Preview-first: by default returns headings + the first chunk of content. Page deeper with offset for long notes. Response includes total_chars, next_offset, budget usage, and remaining research budget.",
+    parameters: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Vault path of the file to read." },
+        offset: {
+          type: "integer",
+          description: "Character offset to start reading from (default 0).",
+        },
+        chars: {
+          type: "integer",
+          description:
+            "Number of characters to read (default is the preview chunk size).",
+        },
+      },
+      required: ["path"],
+      additionalProperties: false,
+    },
+  },
+};
+
+// Retrieval protocol injected into the harness research system prompt.
+const RETRIEVAL_PROTOCOL = `\n\n## Vault Retrieval Protocol
+You have access to whole-vault retrieval tools. Follow this protocol to gather the best context efficiently:
+1. SEARCH FIRST — never guess note paths. Use search_notes (and semantic_search when useful) to find candidate notes.
+2. PREVIEW BEFORE READING — read_file returns headings + a first chunk by default. Only page deeper (offset) if the preview is relevant.
+3. RESPECT THE BUDGET — every read_file call reports budgetUsed / budgetRemaining. Stop reading once you have enough; do not exhaust the budget on peripheral notes.
+4. PREFER DENSE NOTES — prefer short, on-topic notes over long tangential ones.
+5. DEDUP — notes already shown in <degree_1_*> / <semantic_bridges> context are excluded from search results automatically. Do not request them again.`;
+
+// Harness tools: on-demand vault retrieval (search/rank/preview/paged read).
+// read_file is swapped for the paged variant; list/get_link_graph are kept.
+const HARNESS_TOOLS = [
+  HARNESS_READ_FILE_TOOL,
+  ...LINKED_NOTE_TOOLS.filter(
+    (t: any) => t.function.name !== "read_file"
+  ),
+  {
+    type: "function",
+    function: {
+      name: "search_notes",
+      description:
+        "Search the whole vault for notes matching a query. Ranked by relevance (title, alias, tag, content, and semantic similarity when the vector daemon is online). Returns candidates with scores and snippets so you can pick which to read. Excludes notes already provided in the context.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: {
+            type: "string",
+            description: "Free-text search query (also works with #tag).",
+          },
+          mode: {
+            type: "string",
+            enum: ["auto", "title", "content", "tag", "semantic"],
+            description:
+              "auto fuses title/alias/tag/content/semantic. title restricts to note titles+aliases, content to full-text, tag to tags, semantic to vector similarity.",
+          },
+          limit: {
+            type: "integer",
+            description: "Max candidates to return (default 10).",
+          },
+        },
+        required: ["query"],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "semantic_search",
+      description:
+        "Vector-similarity search over the whole vault for a query string (requires the local Python daemon's /search_text endpoint).",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Query text to embed." },
+          top_k: {
+            type: "integer",
+            description: "Number of results (default 5).",
+          },
+        },
+        required: ["query"],
+        additionalProperties: false,
+      },
+    },
+  },
+];
+
 // ─────────────────────────────────────────────
 // Diagnostic Modal
 // ─────────────────────────────────────────────
@@ -283,13 +396,35 @@ interface ContextNoteInfo {
 
 interface ContextDebugInfo {
   timestamp: string;
+  mode: "normal" | "thinking" | "harness";
   currentFile: string;
   docTotal: number;
+  bodyChars: number;
   tailChars: number;
+  trailingSpaceChars: number;
   payloadChars: number;
+  sectionChars: {
+    degree1Incoming: number;
+    degree1Outgoing: number;
+    degree2Metadata: number;
+    semanticBridges: number;
+    buffer: number;
+  };
   contextNotes: ContextNoteInfo[];
   scStatus: string;
   workerTimeMs: number;
+  settings: { key: string; value: string }[];
+  harness?: {
+    budgetLimit: number;
+    budgetUsed: number;
+    budgetRemaining: number;
+    toolRounds: number;
+    toolCalls: number;
+    semanticStatus: string;
+    indexStatus: string;
+    searches: { query: string; mode: string; hits: number; tookMs: number; semantic: boolean }[];
+    reads: { path: string; offset: number; chars: number; total: number }[];
+  };
 }
 
 class ContextDebugModal extends Modal {
@@ -326,11 +461,98 @@ class ContextDebugModal extends Modal {
 
     const infoGrid = contentEl.createEl("div");
     infoGrid.style.cssText =
-      "display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 20px; font-size: 13px; font-weight: normal;";
+      "display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 16px; font-size: 13px; font-weight: normal;";
+    infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">Mode:</span> <code>${info.mode}</code>`;
     infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">File:</span> ${info.currentFile}`;
     infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">Vector Math:</span> ${info.scStatus} <span style="color:var(--color-purple); font-family:var(--font-monospace)">(${info.workerTimeMs.toFixed(1)}ms)</span>`;
     infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">Payload Size:</span> ${info.payloadChars} chars <span style="color:var(--text-muted)">(~${approxTokens} tokens)</span>`;
+    infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">Doc split:</span> ${info.bodyChars} body + ${info.tailChars} tail + ${info.trailingSpaceChars} ws`;
     infoGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">Nodes:</span> ${d1InCount} in, ${d1OutCount} out, ${d2Count} N₂, ${semCount} sem, ${bufCount} buf`;
+
+    // ── Section char breakdown ─────────────────────────────
+    const sec = info.sectionChars;
+    const sectionBar = contentEl.createEl("div");
+    sectionBar.style.cssText =
+      "display:flex; align-items:center; gap:12px; font-size:11px; color:var(--text-muted); margin-bottom:18px; font-family:var(--font-monospace); font-weight: normal;";
+    const total = Math.max(
+      1,
+      sec.degree1Incoming + sec.degree1Outgoing + sec.degree2Metadata + sec.semanticBridges + sec.buffer
+    );
+    const parts: [string, string, number][] = [
+      ["N₁in", "#8ab4f8", sec.degree1Incoming],
+      ["N₁out", "#81c995", sec.degree1Outgoing],
+      ["N₂", "#f28b82", sec.degree2Metadata],
+      ["Sem", "#fca311", sec.semanticBridges],
+      ["Buf", "#4fc3f7", sec.buffer],
+    ];
+    const bar = sectionBar.createEl("div");
+    bar.style.cssText = "flex:1; display:flex; height:8px; border-radius:4px; overflow:hidden; background:var(--background-modifier-border);";
+    for (const [label, color, chars] of parts) {
+      const seg = bar.createEl("div");
+      seg.style.cssText = `background:${color}; width:${(chars / total) * 100}%;`;
+      seg.title = `${label}: ${chars}`;
+    }
+    sectionBar.createEl("span").textContent = parts
+      .map(([l, , c]) => `${l} ${c}`)
+      .join(" · ");
+
+    // ── Harness stats (when present) ───────────────────────
+    if (info.harness) {
+      const h = info.harness;
+      const harBox = contentEl.createEl("div");
+      harBox.style.cssText =
+        "border:1px solid var(--background-modifier-border); border-radius:8px; padding:12px 14px; margin-bottom:16px; background:var(--background-primary-alt);";
+      const harHead = harBox.createEl("div");
+      harHead.style.cssText = "font-size:12px; font-weight:600; margin-bottom:8px; color:var(--color-cyan);";
+      harHead.textContent = "Harness (agentic retrieval)";
+
+      const harGrid = harBox.createEl("div");
+      harGrid.style.cssText =
+        "display:grid; grid-template-columns: 1fr 1fr 1fr; gap:8px 16px; font-size:12px; margin-bottom:10px; font-weight: normal;";
+      const pct = h.budgetLimit > 0 ? Math.round((h.budgetUsed / h.budgetLimit) * 100) : 0;
+      harGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">Budget:</span> ${h.budgetUsed} / ${h.budgetLimit} (<b>${pct}%</b>, ${h.budgetRemaining} left)`;
+      harGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">Rounds:</span> ${h.toolRounds} · <span style="color:var(--text-muted)">Calls:</span> ${h.toolCalls}`;
+      harGrid.createEl("div").innerHTML = `<span style="color:var(--text-muted)">Semantic:</span> ${h.semanticStatus} · <span style="color:var(--text-muted)">Index:</span> ${h.indexStatus}`;
+
+      if (h.searches.length > 0) {
+        const sHead = harBox.createEl("div");
+        sHead.style.cssText = "font-size:11px; color:var(--text-muted); margin:6px 0 4px;";
+        sHead.textContent = "Searches";
+        for (const s of h.searches) {
+          const row = harBox.createEl("div");
+          row.style.cssText = "font-size:12px; font-family:var(--font-monospace); padding:1px 0; font-weight: normal;";
+          row.textContent = `↳ "${s.query}" [${s.mode}]${s.semantic ? " +sem" : ""} → ${s.hits} hits (${s.tookMs.toFixed(0)}ms)`;
+        }
+      }
+      if (h.reads.length > 0) {
+        const rHead = harBox.createEl("div");
+        rHead.style.cssText = "font-size:11px; color:var(--text-muted); margin:6px 0 4px;";
+        rHead.textContent = "Reads";
+        for (const r of h.reads) {
+          const row = harBox.createEl("div");
+          row.style.cssText = "font-size:12px; font-family:var(--font-monospace); padding:1px 0; font-weight: normal;";
+          row.textContent = `↳ ${r.path} @${r.offset}+${r.chars} (of ${r.total})`;
+        }
+      }
+    }
+
+    // ── Benign settings / parameters ───────────────────────
+    const settingsHead = contentEl.createEl("div");
+    settingsHead.style.cssText = "font-size:12px; font-weight:600; margin:4px 0 8px; color:var(--text-normal);";
+    settingsHead.textContent = "Parameters";
+    const settingsGrid = contentEl.createEl("div");
+    settingsGrid.style.cssText =
+      "display:grid; grid-template-columns: 1fr 1fr; gap:3px 18px; font-size:12px; margin-bottom:20px; font-weight: normal;";
+    for (const s of info.settings) {
+      const row = settingsGrid.createEl("div");
+      row.style.cssText = "display:flex; justify-content:space-between; gap:8px; border-bottom:1px dashed var(--background-modifier-border); padding:2px 0;";
+      row.createEl("span", { text: s.key, cls: "setting-item-description" });
+      row.createEl("span", {
+        text: s.value,
+        cls: "setting-item-description",
+        attr: { style: "font-family:var(--font-monospace); color:var(--text-muted); text-align:right;" },
+      });
+    }
 
     const noteTable = contentEl.createEl("table");
     noteTable.style.cssText =
@@ -344,7 +566,7 @@ class ContextDebugModal extends Modal {
 
     for (const n of info.contextNotes) {
       const row = noteTable.createEl("tr");
-      let reasonText = n.source;
+      let reasonText: string = n.source;
       let badgeColor = "#ffffff";
       let badgeBg = "rgba(255,255,255,0.1)";
 
@@ -952,6 +1174,15 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     });
 
     this.addCommand({
+      id: "deepseek-trigger-harness-completion",
+      name: "Trigger DeepSeek harness completion (agentic retrieval)",
+      hotkeys: [{ modifiers: ["Alt", "Shift"], key: "h" }],
+      editorCallback: (editor: Editor, view: MarkdownView) => {
+        this.triggerCompletion(editor, view, "harness");
+      },
+    });
+
+    this.addCommand({
       id: "deepseek-show-context-debug",
       name: "Show last context debug info",
       callback: () => {
@@ -1109,7 +1340,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
 
   // ── Core Engine ───────────────────────────────────────────────
 
-  async triggerCompletion(editor: Editor, view: MarkdownView, mode: "normal" | "thinking" = "normal"): Promise<void> {
+  async triggerCompletion(editor: Editor, view: MarkdownView, mode: "normal" | "thinking" | "harness" = "normal"): Promise<void> {
     if (this.busy) return;
     if (!this.settings.apiKey) {
       this.setStatus("Missing API Key", 5000);
@@ -1117,10 +1348,25 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     }
 
     const thinking = mode === "thinking";
-    const model = thinking ? this.settings.thinkingModel : this.settings.completionModel;
-    const maxTokens = thinking ? this.settings.thinkingMaxTokens : this.settings.maxTokens;
-    const reasoningEffort = thinking ? this.settings.thinkingReasoningEffort : undefined;
-    const statusTag = thinking ? " (thinking)" : "";
+    const harness = mode === "harness";
+    const agentic = harness || thinking;
+    const model = harness
+      ? this.settings.harnessModel
+      : thinking
+      ? this.settings.thinkingModel
+      : this.settings.completionModel;
+    const maxTokens = harness
+      ? this.settings.harnessMaxTokens
+      : thinking
+      ? this.settings.thinkingMaxTokens
+      : this.settings.maxTokens;
+    const reasoningEffort = agentic
+      ? this.settings.thinkingReasoningEffort
+      : undefined;
+    const statusTag = harness ? " (harness)" : thinking ? " (thinking)" : "";
+    const roundCap = harness
+      ? this.settings.harnessMaxToolRounds
+      : this.settings.maxToolRounds;
 
     const cmView = (editor as any).cm as EditorView;
     if (!cmView) return;
@@ -1149,7 +1395,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         strippedDoc.slice(0, strippedDoc.length - rawTail.length) +
         trailingSpace;
 
-      // Build Context
+      // Build Context (harness uses the higher thinking caps)
       const {
         degree1IncomingJson,
         degree1OutgoingJson,
@@ -1158,13 +1404,13 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         debugNotes,
         scStatus,
         workerTimeMs,
-      } = await this.buildHybridContext(currentFile, thinking);
+        includedPaths,
+      } = await this.buildHybridContext(currentFile, agentic, harness);
 
-      // Synchronous Buffer Context
-      const bufferContextString = this.getBufferContext(
-        currentFile,
-        debugNotes
-      );
+      // Synchronous Buffer Context (skipped in lean harness mode)
+      const bufferContextString = harness
+        ? ""
+        : this.getBufferContext(currentFile, debugNotes);
 
       const totalPayloadChars =
         degree1IncomingJson.length +
@@ -1173,24 +1419,34 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         semanticBridgesJson.length +
         bufferContextString.length;
 
-      this.lastContextDebug = {
-        timestamp: new Date().toLocaleTimeString(),
-        currentFile: currentFile.path,
-        docTotal: fullDoc.length,
-        tailChars: tail.length,
-        payloadChars: totalPayloadChars,
-        contextNotes: debugNotes,
-        scStatus,
-        workerTimeMs,
-      };
+      // Harness engine (search / budget / paged reads / dedup)
+      let harnessEngine: HarnessEngine | null = null;
+      if (harness) {
+        harnessEngine = new HarnessEngine(this.app, {
+          budgetLimit: this.settings.harnessResearchCharBudget,
+          previewChars: this.settings.harnessReadPreviewChars,
+          backendPort: this.settings.backendPort,
+          enableSemantic: this.settings.harnessEnableSemantic,
+          onStatus: (t) => {
+            if (t) this.setStatus(t);
+          },
+        });
+        harnessEngine.reset(
+          this.settings.harnessResearchCharBudget,
+          includedPaths
+        );
+      }
 
       this.setStatus(`streaming from deepseek${statusTag}...`);
 
       let completion: string;
 
-      if (thinking && this.settings.enableAgenticTools) {
-        // Phase 1: Agentic research (no prefix, with tools)
-        const researchFindings = await this.runToolResearch(
+      // Phase 1: Agentic research (no prefix, with tools)
+      let researchFindings: string | null | undefined;
+      if (agentic && this.settings.enableAgenticTools) {
+        const tools = harness ? HARNESS_TOOLS : LINKED_NOTE_TOOLS;
+        const protocolAddendum = harness ? RETRIEVAL_PROTOCOL : "";
+        researchFindings = await this.runAgenticResearch(
           body,
           researchTail,
           currentFile.basename,
@@ -1199,131 +1455,97 @@ export default class DeepSeekCompletionPlugin extends Plugin {
           degree2MetadataJson,
           semanticBridgesJson,
           bufferContextString,
-          currentFile,
           model,
           maxTokens,
-          reasoningEffort
+          reasoningEffort,
+          tools,
+          protocolAddendum,
+          harnessEngine ?? undefined,
+          roundCap
         );
+      }
 
-        // Phase 2: Standard prefix completion with research injected
-        this.setStatus(`generating completion${statusTag}...`);
+      // Phase 2: Standard prefix completion (with research injected)
+      this.setStatus(`generating completion${statusTag}...`);
 
-        const researchMessages = this.buildPrompt(
-          body,
-          tail,
-          degree1IncomingJson,
-          degree1OutgoingJson,
-          degree2MetadataJson,
-          semanticBridgesJson,
-          currentFile.basename,
-          bufferContextString,
-          researchFindings ?? undefined
-        );
+      const messages = this.buildPrompt(
+        body,
+        tail,
+        degree1IncomingJson,
+        degree1OutgoingJson,
+        degree2MetadataJson,
+        semanticBridgesJson,
+        currentFile.basename,
+        bufferContextString,
+        researchFindings ?? undefined
+      );
 
-        const result = await callDeepSeekPrefixCompletionStream(
-          this.settings.apiKey,
-          researchMessages,
-          maxTokens,
-          this.settings.temperature,
-          this.abortController.signal,
-          (liveText: string) => {
-            let cleanText = liveText.replace(
-              /\\\\(?=[a-zA-Z_\[\]{}])/g,
-              "\\"
-            );
-            if (tail && cleanText.startsWith(tail)) {
-              cleanText = cleanText.slice(tail.length);
-            } else {
-              const words = tail.split(/\s+/);
-              for (
-                let i = words.length - 1;
-                i >= 0 && words.slice(i).join(" ").length >= 20;
-                i--
-              ) {
-                const suffix = words.slice(i).join(" ");
-                if (cleanText.startsWith(suffix)) {
-                  cleanText = cleanText.slice(suffix.length).trimStart();
-                  break;
-                }
-              }
-            }
-            if (cleanText)
-              cmView.dispatch({
-                effects: effectSetGhost.of({ text: cleanText, anchorPos }),
-              });
-          },
-          { model, ...(reasoningEffort ? { reasoningEffort } : {}) }
-        );
+      const result = await callDeepSeekPrefixCompletionStream(
+        this.settings.apiKey,
+        messages,
+        maxTokens,
+        this.settings.temperature,
+        this.abortController.signal,
+        (liveText: string) => {
+          const cleanText = this.stripEchoedPrefix(liveText, tail);
+          if (cleanText)
+            cmView.dispatch({
+              effects: effectSetGhost.of({ text: cleanText, anchorPos }),
+            });
+        },
+        { model, ...(reasoningEffort ? { reasoningEffort } : {}) }
+      );
 
-        completion = result.content;
-        if (thinking && result.completionTokens > 0 && completion.trim().length < 100) {
-          const pct = Math.round((result.completionTokens / this.settings.thinkingMaxTokens) * 100);
-          if (pct > 70) {
-            this.setStatus(
-              `thinking choked: ${pct}% budget used (${result.completionTokens}/${this.settings.thinkingMaxTokens}) — raise maxTokens`,
-              12000
-            );
-          }
-        }
-      } else {
-        // Standard flow (no tools)
-        const messages = this.buildPrompt(
-          body,
-          tail,
-          degree1IncomingJson,
-          degree1OutgoingJson,
-          degree2MetadataJson,
-          semanticBridgesJson,
-          currentFile.basename,
-          bufferContextString
-        );
-
-        const result = await callDeepSeekPrefixCompletionStream(
-          this.settings.apiKey,
-          messages,
-          maxTokens,
-          this.settings.temperature,
-          this.abortController.signal,
-          (liveText: string) => {
-            let cleanText = liveText.replace(
-              /\\\\(?=[a-zA-Z_\[\]{}])/g,
-              "\\"
-            );
-            if (tail && cleanText.startsWith(tail)) {
-              cleanText = cleanText.slice(tail.length);
-            } else {
-              const words = tail.split(/\s+/);
-              for (
-                let i = words.length - 1;
-                i >= 0 && words.slice(i).join(" ").length >= 20;
-                i--
-              ) {
-                const suffix = words.slice(i).join(" ");
-                if (cleanText.startsWith(suffix)) {
-                  cleanText = cleanText.slice(suffix.length).trimStart();
-                  break;
-                }
-              }
-            }
-            if (cleanText)
-              cmView.dispatch({
-                effects: effectSetGhost.of({ text: cleanText, anchorPos }),
-              });
-          },
-          { model, ...(reasoningEffort ? { reasoningEffort } : {}) }
-        );
-
-        completion = result.content;
-        if (thinking && result.completionTokens > 0 && completion.trim().length < 100) {
-          const pct = Math.round((result.completionTokens / this.settings.thinkingMaxTokens) * 100);
-          if (pct > 70) {
-            this.setStatus(
-              `thinking choked: ${pct}% budget used (${result.completionTokens}/${this.settings.thinkingMaxTokens}) — raise maxTokens`,
-              12000
-            );
-          }
+      completion = result.content;
+      if (
+        agentic &&
+        result.completionTokens > 0 &&
+        completion.trim().length < 100
+      ) {
+        const pct = Math.round((result.completionTokens / maxTokens) * 100);
+        if (pct > 70) {
+          this.setStatus(
+            `${harness ? "harness" : "thinking"} choked: ${pct}% budget used (${result.completionTokens}/${maxTokens}) — raise maxTokens`,
+            12000
+          );
         }
       }
+
+      // Capture final debug info (includes harness stats + benign parameters)
+      this.lastContextDebug = {
+        timestamp: new Date().toLocaleTimeString(),
+        mode,
+        currentFile: currentFile.path,
+        docTotal: fullDoc.length,
+        bodyChars: body.length,
+        tailChars: tail.length,
+        trailingSpaceChars: trailingSpace.length,
+        payloadChars: totalPayloadChars,
+        sectionChars: {
+          degree1Incoming: degree1IncomingJson.length,
+          degree1Outgoing: degree1OutgoingJson.length,
+          degree2Metadata: degree2MetadataJson.length,
+          semanticBridges: semanticBridgesJson.length,
+          buffer: bufferContextString.length,
+        },
+        contextNotes: debugNotes,
+        scStatus,
+        workerTimeMs,
+        settings: this.buildDebugSettings(),
+        harness: harnessEngine
+          ? {
+              budgetLimit: this.settings.harnessResearchCharBudget,
+              budgetUsed: harnessEngine.stats.budgetUsed,
+              budgetRemaining: harnessEngine.budgetRemaining(),
+              toolRounds: harnessEngine.stats.toolRounds,
+              toolCalls: harnessEngine.stats.toolCalls,
+              semanticStatus: harnessEngine.stats.semanticStatus,
+              indexStatus: harnessEngine.stats.indexStatus,
+              searches: harnessEngine.stats.searches,
+              reads: harnessEngine.stats.reads,
+            }
+          : undefined,
+      };
 
       if (!completion.trim()) {
         this.setStatus("empty response — see diagnostic", 6000);
@@ -1335,23 +1557,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         return;
       }
 
-      completion = completion.replace(/\\\\(?=[a-zA-Z_\[\]{}])/g, "\\");
-      if (tail && completion.startsWith(tail)) {
-        completion = completion.slice(tail.length);
-      } else {
-        const words = tail.split(/\s+/);
-        for (
-          let i = words.length - 1;
-          i >= 0 && words.slice(i).join(" ").length >= 20;
-          i--
-        ) {
-          const suffix = words.slice(i).join(" ");
-          if (completion.startsWith(suffix)) {
-            completion = completion.slice(suffix.length).trimStart();
-            break;
-          }
-        }
-      }
+      completion = this.stripEchoedPrefix(completion, tail);
 
       this.sentences = splitSentences(completion);
       this.sentenceIdx = 0;
@@ -1370,6 +1576,45 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       this.busy = false;
       this.abortController = null;
     }
+  }
+
+  // Strip any prefix the model echoed back (full tail, then word suffixes)
+  private stripEchoedPrefix(text: string, tail: string): string {
+    let cleanText = text.replace(/\\\\(?=[a-zA-Z_\[\]{}])/g, "\\");
+    if (tail && cleanText.startsWith(tail)) {
+      return cleanText.slice(tail.length);
+    }
+    const words = tail.split(/\s+/);
+    for (
+      let i = words.length - 1;
+      i >= 0 && words.slice(i).join(" ").length >= 20;
+      i--
+    ) {
+      const suffix = words.slice(i).join(" ");
+      if (cleanText.startsWith(suffix)) {
+        return cleanText.slice(suffix.length).trimStart();
+      }
+    }
+    return cleanText;
+  }
+
+  // Benign settings snapshot for the debug modal (secrets excluded)
+  private buildDebugSettings(): { key: string; value: string }[] {
+    const SKIP = new Set(["apiKey", "deepseekApiKey", "googleApiKeys"]);
+    const s = this.settings as unknown as Record<string, unknown>;
+    const out: { key: string; value: string }[] = [];
+    for (const k of Object.keys(s).sort()) {
+      if (SKIP.has(k)) continue;
+      const v = s[k];
+      if (v === undefined || v === null || v === "") continue;
+      let str: string;
+      if (typeof v === "boolean") str = v ? "true" : "false";
+      else if (typeof v === "object") str = JSON.stringify(v);
+      else str = String(v);
+      if (str.length > 80) str = str.slice(0, 80) + "…";
+      out.push({ key: k, value: str });
+    }
+    return out;
   }
 
   private extractTopologicalEdges(
@@ -1405,7 +1650,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     return { in_links: Array.from(inLinks), out_links: Array.from(outLinks) };
   }
 
-  private async buildHybridContext(startFile: TFile, thinking = false): Promise<{
+  private async buildHybridContext(startFile: TFile, thinking = false, lean = false): Promise<{
     degree1IncomingJson: string;
     degree1OutgoingJson: string;
     degree2MetadataJson: string;
@@ -1413,6 +1658,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     debugNotes: ContextNoteInfo[];
     scStatus: string;
     workerTimeMs: number;
+    includedPaths: Set<string>;
   }> {
     const debugNotes: ContextNoteInfo[] = [];
     const includedPaths = new Set<string>([startFile.path]);
@@ -1550,6 +1796,22 @@ export default class DeepSeekCompletionPlugin extends Plugin {
         is_truncated: isTruncated,
       });
       n1Files_Outgoing.push(n);
+    }
+
+    // Lean mode (harness): stop after N₁ in/out — everything deeper is
+    // retrieved on demand by the agent (search/read tools). This keeps the
+    // static payload small ("best answer at least cost").
+    if (lean) {
+      return {
+        degree1IncomingJson: JSON.stringify(degree1Incoming),
+        degree1OutgoingJson: JSON.stringify(degree1Outgoing),
+        degree2MetadataJson: "[]",
+        semanticBridgesJson: "[]",
+        debugNotes,
+        scStatus: "lean (on-demand)",
+        workerTimeMs: 0,
+        includedPaths,
+      };
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -1828,6 +2090,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       debugNotes,
       scStatus,
       workerTimeMs,
+      includedPaths,
     };
   }
 
@@ -2052,7 +2315,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
 
   // ── Agentic Research Phase ────────────────────────────────────
 
-  private async runToolResearch(
+  private async runAgenticResearch(
     body: string,
     researchTail: string,
     basename: string,
@@ -2061,16 +2324,20 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     degree2MetadataJson: string,
     semanticBridgesJson: string,
     bufferContextString: string,
-    currentFile: TFile,
     model: string,
     maxTokens: number,
-    reasoningEffort?: "high" | "max"
+    reasoningEffort: "high" | "max" | undefined,
+    tools: any[],
+    protocolAddendum: string,
+    harnessEngine?: HarnessEngine,
+    maxRounds: number = this.settings.maxToolRounds
   ): Promise<string | null> {
     const researchMessages: DeepSeekMessage[] = [
       {
         role: "system",
         content:
           this.settings.systemPrompt +
+          protocolAddendum +
           "\n\nYou have access to tools that can read linked notes and explore the vault graph. " +
           "The user was writing immediately before the cursor:\n<current_tail>" +
           researchTail +
@@ -2087,35 +2354,30 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       {
         role: "user",
         content:
-          `${bufferContextString}` +
-          `<context_guide>\n` +
-          `degree_1_incoming: full note content of backlinks — highest priority, emulate their prose style and structure.\n` +
-          `degree_1_outgoing: full note content of outlinks — highest priority, emulate their prose style and structure.\n` +
-          `degree_2_metadata: edge skeletons (in/out link counts only) — structural awareness, not style.\n` +
-          `semantic_bridges: vector-similar notes — use for conceptual depth and ideas, not for tone.\n` +
-          `</context_guide>\n\n` +
-          `<degree_1_incoming>\n${degree1IncomingJson}\n</degree_1_incoming>\n\n` +
-          `<degree_1_outgoing>\n${degree1OutgoingJson}\n</degree_1_outgoing>\n\n` +
-          `<degree_2_metadata>\n${degree2MetadataJson}\n</degree_2_metadata>\n\n` +
-          `<semantic_bridges>\n${semanticBridgesJson}\n</semantic_bridges>\n\n` +
-          `The note you are researching is titled: "${basename}"\n\n` +
-          `<note_body>\n${body}</note_body>\n\n` +
-          `Use the available tools to research linked notes and gather additional context. ` +
+          this.buildContextBlock(
+            bufferContextString,
+            degree1IncomingJson,
+            degree1OutgoingJson,
+            degree2MetadataJson,
+            semanticBridgesJson,
+            `The note you are researching is titled: "${basename}"`,
+            body
+          ) +
+          `\n\nUse the available tools to research linked notes and gather additional context. ` +
           `When finished, output your plan in <research_plan> format.`,
       },
     ];
 
     let allFindings = "";
 
-    for (let round = 0; round < this.settings.maxToolRounds; round++) {
-      this.setStatus(
-        `researching (${round + 1}/${this.settings.maxToolRounds}) (thinking)…`
-      );
+    for (let round = 0; round < maxRounds; round++) {
+      if (harnessEngine) harnessEngine.stats.toolRounds = round + 1;
+      this.setStatus(`researching (${round + 1}/${maxRounds})…`);
 
       const result = await callDeepSeekWithToolsStream(
         this.settings.apiKey,
         researchMessages,
-        LINKED_NOTE_TOOLS,
+        tools,
         maxTokens,
         this.abortController!.signal,
         undefined,
@@ -2127,6 +2389,7 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       }
 
       if (result.toolCalls.length === 0) break;
+      if (harnessEngine) harnessEngine.stats.toolCalls += result.toolCalls.length;
 
       const assistantMsg: DeepSeekMessage = {
         role: "assistant",
@@ -2140,37 +2403,82 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       };
       researchMessages.push(assistantMsg);
 
-      for (const tc of result.toolCalls) {
-        let toolResult: string;
-        try {
-          const args = JSON.parse(tc.arguments);
-          switch (tc.functionName) {
-            case "list_linked_files":
-              toolResult = await this.executeListLinkedFiles(
-                args.path,
-                args.degree,
-                args.direction
-              );
-              break;
-            case "read_file":
-              toolResult = await this.executeReadFile(args.path);
-              break;
-            case "get_link_graph":
-              toolResult = await this.executeGetLinkGraph(
-                args.path,
-                args.degree
-              );
-              break;
-            default:
-              toolResult = JSON.stringify({
-                error: `Unknown tool: ${tc.functionName}`,
-              });
+      // Execute all tool calls in this round in parallel.
+      const outcomes = await Promise.all(
+        result.toolCalls.map(async (tc) => {
+          let toolResult: string;
+          try {
+            const args = JSON.parse(tc.arguments);
+            switch (tc.functionName) {
+              case "list_linked_files":
+                toolResult = await this.executeListLinkedFiles(
+                  args.path,
+                  args.degree,
+                  args.direction
+                );
+                break;
+              case "read_file":
+                if (harnessEngine) {
+                  const r = await harnessEngine.readFile(
+                    args.path,
+                    args.offset ?? 0,
+                    args.chars
+                  );
+                  toolResult = JSON.stringify(r);
+                } else {
+                  toolResult = await this.executeReadFile(args.path);
+                }
+                break;
+              case "get_link_graph":
+                toolResult = await this.executeGetLinkGraph(
+                  args.path,
+                  args.degree
+                );
+                break;
+              case "search_notes":
+                if (!harnessEngine) {
+                  toolResult = JSON.stringify({
+                    error: "search_notes is only available in harness mode",
+                  });
+                  break;
+                }
+                toolResult = JSON.stringify(
+                  await harnessEngine.searchNotes(
+                    args.query,
+                    args.mode ?? "auto",
+                    args.limit ?? this.settings.harnessSearchTopK
+                  )
+                );
+                break;
+              case "semantic_search":
+                if (!harnessEngine) {
+                  toolResult = JSON.stringify({
+                    error: "semantic_search is only available in harness mode",
+                  });
+                  break;
+                }
+                toolResult = JSON.stringify(
+                  await harnessEngine.semanticSearch(
+                    args.query,
+                    args.top_k ?? 5
+                  )
+                );
+                break;
+              default:
+                toolResult = JSON.stringify({
+                  error: `Unknown tool: ${tc.functionName}`,
+                });
+            }
+          } catch (e) {
+            toolResult = JSON.stringify({
+              error: `Failed to execute ${tc.functionName}: ${(e as Error).message}`,
+            });
           }
-        } catch (e) {
-          toolResult = JSON.stringify({
-            error: `Failed to execute ${tc.functionName}: ${(e as Error).message}`,
-          });
-        }
+          return { tc, toolResult };
+        })
+      );
+
+      for (const { tc, toolResult } of outcomes) {
         researchMessages.push({
           role: "tool",
           tool_call_id: tc.id,
@@ -2184,6 +2492,75 @@ export default class DeepSeekCompletionPlugin extends Plugin {
 
   // ── Prompt Builder ────────────────────────────────────────────
 
+  // Shared user-message context assembler. Emits buffer + <context_guide> +
+  // only the non-empty context sections, then research findings / title / body.
+  // In lean (harness) mode the dropped sections are "[]" and vanish here.
+  private buildContextBlock(
+    bufferContextString: string,
+    degree1IncomingJson: string,
+    degree1OutgoingJson: string,
+    degree2MetadataJson: string,
+    semanticBridgesJson: string,
+    titleLine: string,
+    body: string,
+    researchFindings?: string
+  ): string {
+    const hasContent = (json: string): boolean => {
+      if (!json || !json.trim()) return false;
+      try {
+        const parsed = JSON.parse(json);
+        return Array.isArray(parsed) ? parsed.length > 0 : true;
+      } catch {
+        return json.trim().length > 0;
+      }
+    };
+
+    const guide: string[] = [];
+    let out = bufferContextString;
+
+    if (hasContent(degree1IncomingJson)) {
+      guide.push(
+        "degree_1_incoming: full note content of backlinks — highest priority, emulate their prose style and structure."
+      );
+    }
+    if (hasContent(degree1OutgoingJson)) {
+      guide.push(
+        "degree_1_outgoing: full note content of outlinks — highest priority, emulate their prose style and structure."
+      );
+    }
+    if (hasContent(degree2MetadataJson)) {
+      guide.push(
+        "degree_2_metadata: edge skeletons (in/out link counts only) — structural awareness, not style."
+      );
+    }
+    if (hasContent(semanticBridgesJson)) {
+      guide.push(
+        "semantic_bridges: vector-similar notes — use for conceptual depth and ideas, not for tone."
+      );
+    }
+
+    if (guide.length > 0) {
+      out += `<context_guide>\n${guide.join("\n")}\n</context_guide>\n\n`;
+    }
+    if (hasContent(degree1IncomingJson)) {
+      out += `<degree_1_incoming>\n${degree1IncomingJson}\n</degree_1_incoming>\n\n`;
+    }
+    if (hasContent(degree1OutgoingJson)) {
+      out += `<degree_1_outgoing>\n${degree1OutgoingJson}\n</degree_1_outgoing>\n\n`;
+    }
+    if (hasContent(degree2MetadataJson)) {
+      out += `<degree_2_metadata>\n${degree2MetadataJson}\n</degree_2_metadata>\n\n`;
+    }
+    if (hasContent(semanticBridgesJson)) {
+      out += `<semantic_bridges>\n${semanticBridgesJson}\n</semantic_bridges>\n\n`;
+    }
+    if (researchFindings) {
+      out += `<research_findings>\n${researchFindings}\n</research_findings>\n\n`;
+    }
+    out += `${titleLine}\n\n<note_body>\n${body}</note_body>`;
+    return out;
+  }
+
   private buildPrompt(
     body: string,
     tail: string,
@@ -2195,10 +2572,6 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     bufferContextString: string,
     researchFindings?: string
   ): DeepSeekMessage[] {
-    const researchBlock = researchFindings
-      ? `<research_findings>\n${researchFindings}\n</research_findings>\n\n`
-      : "";
-
     const systemContent = researchFindings
       ? this.settings.systemPrompt +
         "\n\nThe <research_findings> block contains a pre-computed research plan. " +
@@ -2213,21 +2586,16 @@ export default class DeepSeekCompletionPlugin extends Plugin {
       },
       {
         role: "user",
-        content:
-          `${bufferContextString}` +
-          `<context_guide>\n` +
-          `degree_1_incoming: full note content of backlinks — highest priority, emulate their prose style and structure.\n` +
-          `degree_1_outgoing: full note content of outlinks — highest priority, emulate their prose style and structure.\n` +
-          `degree_2_metadata: edge skeletons (in/out link counts only) — structural awareness, not style.\n` +
-          `semantic_bridges: vector-similar notes — use for conceptual depth and ideas, not for tone.\n` +
-          `</context_guide>\n\n` +
-          `<degree_1_incoming>\n${degree1IncomingJson}\n</degree_1_incoming>\n\n` +
-          `<degree_1_outgoing>\n${degree1OutgoingJson}\n</degree_1_outgoing>\n\n` +
-          `<degree_2_metadata>\n${degree2MetadataJson}\n</degree_2_metadata>\n\n` +
-          `<semantic_bridges>\n${semanticBridgesJson}\n</semantic_bridges>\n\n` +
-          `${researchBlock}` +
-          `The note you are continuing is titled: "${basename}"\n\n` +
-          `<note_body>\n${body}</note_body>`,
+        content: this.buildContextBlock(
+          bufferContextString,
+          degree1IncomingJson,
+          degree1OutgoingJson,
+          degree2MetadataJson,
+          semanticBridgesJson,
+          `The note you are continuing is titled: "${basename}"`,
+          body,
+          researchFindings
+        ),
       },
       {
         role: "assistant",
@@ -2542,6 +2910,105 @@ class DeepSeekSettingTab extends PluginSettingTab {
           .setDynamicTooltip()
           .onChange(async (v) => {
             this.plugin.settings.thinkingMaxOutgoingDegree1Notes = v;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    // ── Harness Mode ─────────────────────────────────────────────
+    containerEl.createEl("h3", { text: "Harness Mode (agentic retrieval)" });
+
+    new Setting(containerEl)
+      .setName("Model")
+      .setDesc("Model used for harness research + completion (Alt+Shift+H).")
+      .addDropdown((d) =>
+        d
+          .addOption("deepseek-v4-flash", "deepseek-v4-flash")
+          .addOption("deepseek-v4-pro", "deepseek-v4-pro")
+          .setValue(this.plugin.settings.harnessModel)
+          .onChange(async (v) => {
+            this.plugin.settings.harnessModel = v;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Max tokens")
+      .setDesc("Maximum tokens per harness completion.")
+      .addSlider((s) =>
+        s
+          .setLimits(100, 4000, 100)
+          .setValue(this.plugin.settings.harnessMaxTokens)
+          .setDynamicTooltip()
+          .onChange(async (v) => {
+            this.plugin.settings.harnessMaxTokens = v;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Research char budget")
+      .setDesc("Total character budget for all tool reads during the research phase. When exhausted, the model is told to stop reading.")
+      .addSlider((s) =>
+        s
+          .setLimits(5000, 200000, 5000)
+          .setValue(this.plugin.settings.harnessResearchCharBudget)
+          .setDynamicTooltip()
+          .onChange(async (v) => {
+            this.plugin.settings.harnessResearchCharBudget = v;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Search top-k")
+      .setDesc("Default candidate count returned by search_notes.")
+      .addSlider((s) =>
+        s
+          .setLimits(3, 30, 1)
+          .setValue(this.plugin.settings.harnessSearchTopK)
+          .setDynamicTooltip()
+          .onChange(async (v) => {
+            this.plugin.settings.harnessSearchTopK = v;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Read preview chars")
+      .setDesc("Default chunk size returned by read_file before paging deeper.")
+      .addSlider((s) =>
+        s
+          .setLimits(500, 20000, 500)
+          .setValue(this.plugin.settings.harnessReadPreviewChars)
+          .setDynamicTooltip()
+          .onChange(async (v) => {
+            this.plugin.settings.harnessReadPreviewChars = v;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Enable semantic search")
+      .setDesc("Blend daemon /search_text vector results into search_notes (falls back to fuzzy/fulltext when offline).")
+      .addToggle((t) =>
+        t
+          .setValue(this.plugin.settings.harnessEnableSemantic)
+          .onChange(async (v) => {
+            this.plugin.settings.harnessEnableSemantic = v;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Max tool rounds")
+      .setDesc("How many rounds of tool-calling the harness may perform during research.")
+      .addSlider((s) =>
+        s
+          .setLimits(1, 15, 1)
+          .setValue(this.plugin.settings.harnessMaxToolRounds)
+          .setDynamicTooltip()
+          .onChange(async (v) => {
+            this.plugin.settings.harnessMaxToolRounds = v;
             await this.plugin.saveSettings();
           })
       );
