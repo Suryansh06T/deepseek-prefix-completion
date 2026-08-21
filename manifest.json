@@ -2,7 +2,7 @@
   "id": "deepseek-prefix-completion",
   "name": "DeepSeek Prefix Completion",
   "version": "1.0.0",
-  "minAppVersion": "1.4.0",
+  "minAppVersion": "1.7.2",
   "description": "Ghost-text writing assistant powered by DeepSeek's prefix-completion API, with context from your linked notes.",
   "author": "Your Name",
   "authorUrl": "",

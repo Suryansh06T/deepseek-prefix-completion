@@ -549,7 +549,7 @@ class SemanticSearchView extends ItemView {
 
   async updateView() {
     this.clearRetryLoop();
-    const container = this.containerEl.children[1] as HTMLElement;
+    const container = this.contentEl;
     container.empty();
     container.createEl("h4", { text: "Semantic Connections", cls: "sc-header" });
 
@@ -926,6 +926,14 @@ export default class DeepSeekCompletionPlugin extends Plugin {
     });
 
     this.addCommand({
+      id: "deepseek-open-semantic-connections",
+      name: "Open Semantic Connections sidebar",
+      callback: () => {
+        this.activateView();
+      },
+    });
+
+    this.addCommand({
       id: "deepseek-trigger-completion",
       name: "Trigger DeepSeek prefix completion",
       hotkeys: [{ modifiers: ["Alt"], key: " " }],
@@ -962,17 +970,14 @@ export default class DeepSeekCompletionPlugin extends Plugin {
   onunload() {
     document.getElementById("dsc-styles")?.remove();
     if (this.statusClearTimer !== null) clearTimeout(this.statusClearTimer);
+    this.app.workspace.detachLeavesOfType(VIEW_TYPE_SEMANTIC_SEARCH);
   }
 
   async activateView() {
-    const { workspace } = this.app;
-    let leaf: WorkspaceLeaf | null =
-      workspace.getLeavesOfType(VIEW_TYPE_SEMANTIC_SEARCH)[0] ||
-      workspace.getRightLeaf(false);
-    if (leaf) {
-      await leaf.setViewState({ type: VIEW_TYPE_SEMANTIC_SEARCH, active: true });
-      workspace.revealLeaf(leaf);
-    }
+    await this.app.workspace.ensureSideLeaf(VIEW_TYPE_SEMANTIC_SEARCH, "right", {
+      active: true,
+      reveal: true,
+    });
   }
 
   setStatus(text: string, autoClearMs = 0): void {
