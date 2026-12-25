@@ -1,7 +1,7 @@
 # vscode
-.vscode 
+.vscode
 
-# Intellij
+# IntelliJ
 *.iml
 .idea
 
@@ -18,5 +18,11 @@ main.js
 # obsidian
 data.json
 
+# local semantic vector index (rebuilt automatically)
+semantic/
+
 # Exclude macOS Finder (System Explorer) View States
 .DS_Store
+
+# desloppify local state
+.desloppify/
